@@ -1,0 +1,86 @@
+"""End-to-end test of the pipeline on a synthetic video of known reflectance."""
+
+import cv2
+import numpy as np
+import pytest
+
+from reflectlab import checker, pipeline, transfer
+
+W, H, FPS, N = 320, 240, 10.0, 260
+PATCHES = {  # name → (x, y, w, h)
+    "white": (10, 10, 40, 40),
+    "medium_stone_grey": (60, 10, 40, 40),
+    "dark_stone_grey": (110, 10, 40, 40),
+    "black": (160, 10, 40, 40),
+}
+WE = (100, 120, 80, 80)
+R_BLEACHED, R_COLOURED = 0.50, 0.20  # electrode reflectance, all channels
+TAU = 0.8  # s
+
+
+def electrode_reflectance(t):
+    """Square-wave switching every 6 s, first-order approach with time constant TAU."""
+    half = 6.0
+    k = np.floor(t / half).astype(int)
+    ts = k * half
+    colouring = k % 2 == 1
+    start = np.where(colouring, R_BLEACHED, R_COLOURED)
+    end = np.where(colouring, R_COLOURED, R_BLEACHED)
+    r = end + (start - end) * np.exp(-(t - ts) / TAU)
+    return np.where(k == 0, R_BLEACHED, r)
+
+
+@pytest.fixture(scope="module")
+def synthetic_video(tmp_path_factory):
+    path = tmp_path_factory.mktemp("vid") / "synthetic.avi"
+    fourcc = cv2.VideoWriter_fourcc(*"FFV1")  # lossless, so codes are exact
+    vw = cv2.VideoWriter(str(path), fourcc, FPS, (W, H))
+    if not vw.isOpened():
+        pytest.skip("FFV1 encoder not available in this OpenCV build")
+    refs = checker.measured_lego_2x2().rgb
+    gains = np.array([0.80, 0.85, 0.75])
+    for k in range(N):
+        t = k / FPS
+        drift = 1 + 0.05 * np.sin(2 * np.pi * t / 7)  # lamp drift, ±5 %
+        img = np.full((H, W, 3), 0.3)
+        for i, (x, y, w, h) in enumerate(PATCHES.values()):
+            img[y : y + h, x : x + w] = refs[i]
+        x, y, w, h = WE
+        img[y : y + h, x : x + w] = electrode_reflectance(np.array(t))
+        lin = np.clip(img * gains * drift, 0, 1)
+        codes = np.round(255 * transfer.rec709_encode(lin)).astype(np.uint8)
+        vw.write(cv2.cvtColor(codes, cv2.COLOR_RGB2BGR))
+    vw.release()
+    return path
+
+
+def test_pipeline_recovers_reflectance_and_merit(synthetic_video):
+    cfg = pipeline.Config(
+        source=str(synthetic_video),
+        fps=FPS,
+        rois={**{k: list(v) for k, v in PATCHES.items()}, "WE": list(WE)},
+        patches=list(PATCHES),
+        electrodes=["WE"],
+        reference_set="LEGO 2×2, measured (sphere, 2025)",
+        model="auto",
+        offset=True,
+    )
+    stats = pipeline.extract_stats(cfg)
+    assert len(stats) == N
+    cal = pipeline.calibrate(stats, cfg)
+    assert cal.fit.model in ("rec709", "rec709-type", "srgb-type", "power")
+    refl = pipeline.reflectance(stats, cal, cfg)
+    truth = electrode_reflectance(refl.t_s.to_numpy())
+    for c in "RGB":
+        err = np.abs(refl[f"WE_R{c}"] - truth)
+        assert np.percentile(err, 95) < 0.01, f"channel {c}: 95th-percentile error {err.max()}"
+    steps = pipeline.step_merit(refl, cfg, None, 0.0)
+    col = steps[(steps.channel == "G") & (steps.process == "colouring")]
+    assert np.allclose(col.CR, R_BLEACHED / R_COLOURED, rtol=0.05)
+    assert np.allclose(col.tau_s, TAU, rtol=0.15)
+
+
+def test_config_round_trip():
+    cfg = pipeline.Config(source="x.mp4", rois={"WE": [1, 2, 3, 4]}, patches=["white"])
+    back = pipeline.Config.from_yaml(cfg.to_yaml())
+    assert back == cfg

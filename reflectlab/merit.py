@@ -68,8 +68,9 @@ def detect_switches(t, I, jump_factor: float = 20.0, min_gap_s: float | None = N
     return np.array(keep)
 
 
-def detect_switches_optical(t, signal, smooth_pts: int = 5, rel_threshold: float = 0.25,
-                            min_gap_s: float = 2.0):
+def detect_switches_optical(
+    t, signal, smooth_pts: int = 5, rel_threshold: float = 0.25, min_gap_s: float = 2.0
+):
     """Step times from the optical trace alone, for videos without an electrochemical file.
 
     The signal is smoothed, its derivative taken, and every run where |dy/dt| exceeds
@@ -82,7 +83,7 @@ def detect_switches_optical(t, signal, smooth_pts: int = 5, rel_threshold: float
     if smooth_pts > 1:
         y = np.convolve(y, np.ones(smooth_pts) / smooth_pts, mode="same")
     d = np.abs(np.gradient(y, t))
-    d[: smooth_pts] = d[-smooth_pts:] = 0  # edge effects of the moving average
+    d[:smooth_pts] = d[-smooth_pts:] = 0  # edge effects of the moving average
     on = d > rel_threshold * d.max()
     starts = np.flatnonzero(on[1:] & ~on[:-1]) + 1
     times = []
@@ -139,7 +140,7 @@ def step_response(
     t_opt, sig = np.asarray(t_opt, float), np.asarray(signal, float)
     sw = np.asarray(switches, float)
     last = end_time if end_time is not None else float(t_opt[-1])
-    bounds = list(zip(sw, [*sw[1:], last]))
+    bounds = list(zip(sw, [*sw[1:], last], strict=True))
     rows = []
     for n, (ts, te) in enumerate(bounds):
         m = (t_opt >= ts) & (t_opt <= te)
@@ -165,7 +166,7 @@ def step_response(
         row["plateau_reached"] = bool(np.isfinite(row["t95_s"]) and row["t95_s"] < 0.8 * (te - ts))
         try:
             p, _ = optimize.curve_fit(
-                lambda x, r_inf, r0, tau: _first_order(x, r_inf, r0, tau, ts),
+                lambda x, r_inf, r0, tau, ts=ts: _first_order(x, r_inf, r0, tau, ts),
                 tt,
                 yy,
                 p0=(

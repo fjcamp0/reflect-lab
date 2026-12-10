@@ -63,11 +63,34 @@ class EncodedVideo:
         cap.release()
         return out
 
-    def __iter__(self) -> Iterator[tuple[float, np.ndarray]]:
-        """(time in s from the container timestamps, RGB uint8 frame)."""
+    def __len__(self) -> int:
+        """Frames kept after the stride, from the container's frame count."""
+        n = self.info()["frames"]
+        return (n + self.stride - 1) // self.stride
+
+    def frame(self, k: int) -> np.ndarray:
+        """Frame k as RGB uint8 (seeks; for previews, not for runs)."""
         import cv2
 
         cap = cv2.VideoCapture(str(self.path))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, k)
+        ok, bgr = cap.read()
+        cap.release()
+        if not ok:
+            raise OSError(f"{Path(self.path).name}: frame {k} cannot be read")
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    def __iter__(self) -> Iterator[tuple[float, np.ndarray]]:
+        """(time in s, RGB uint8 frame); time = frame index / container fps.
+
+        The container timestamps are not used: in MotionCam HEVC files they repeat
+        and skip (25 duplicates in 1301 frames of video 019), while the frame index
+        matched the RAW sequence to ±13 ms over 30 s.
+        """
+        import cv2
+
+        cap = cv2.VideoCapture(str(self.path))
+        fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
         k = 0
         try:
             while True:
@@ -75,7 +98,7 @@ class EncodedVideo:
                 if not ok:
                     break
                 if k % self.stride == 0:
-                    t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                    t = k / fps
                     ok, bgr = cap.retrieve()
                     if not ok:
                         break
@@ -125,7 +148,7 @@ def raw_to_half_rgb(raw) -> np.ndarray:
     return np.ascontiguousarray(_rotate_to_viewer(out, int(raw.sizes.flip)))
 
 
-_FRAME_NO = re.compile(r"(\d+)(?=\.dng$)", re.IGNORECASE)
+_FRAME_NO = re.compile(r"frame-(\d+)\.dng$", re.IGNORECASE)
 
 
 @dataclass
@@ -145,15 +168,16 @@ class RawSequence:
         else:
             names = [f.name for f in p.iterdir() if f.suffix.lower() == ".dng"]
 
-        def key(n):
-            m = _FRAME_NO.search(n)
-            return int(m.group(1)) if m else 0
-
-        return sorted(names, key=key)
+        if names and all(_FRAME_NO.search(n) for n in names):
+            return sorted(names, key=lambda n: int(_FRAME_NO.search(n).group(1)))
+        return sorted(names)
 
     def frame_numbers(self) -> list[int]:
-        """Frame numbers written in the file names (the time axis is built from them)."""
-        return [int(_FRAME_NO.search(n).group(1)) for n in self._names()]
+        """Frame numbers from 'frame-NNN.dng' names (MotionCam), else 0, 1, 2... by name."""
+        names = self._names()
+        if names and all(_FRAME_NO.search(n) for n in names):
+            return [int(_FRAME_NO.search(n).group(1)) for n in names]
+        return list(range(len(names)))
 
     def read(self, name: str) -> np.ndarray:
         """One frame as half-resolution linear RGB."""
@@ -172,17 +196,22 @@ class RawSequence:
         """(time in s from the frame number and fps, half-resolution linear RGB)."""
         import rawpy
 
-        names = self._names()[:: self.stride]
+        names = self._names()
+        numbers = self.frame_numbers()
         p = Path(self.path)
-        if p.suffix.lower() == ".zip":
-            with zipfile.ZipFile(p) as z:
-                for n in names:
-                    with rawpy.imread(io.BytesIO(z.read(n))) as raw:
-                        yield int(_FRAME_NO.search(n).group(1)) / self.fps, raw_to_half_rgb(raw)
-        else:
-            for n in names:
-                with rawpy.imread(str(p / n)) as raw:
-                    yield int(_FRAME_NO.search(n).group(1)) / self.fps, raw_to_half_rgb(raw)
+        z = zipfile.ZipFile(p) if p.suffix.lower() == ".zip" else None
+        try:
+            for n, k in list(zip(names, numbers, strict=True))[:: self.stride]:
+                src = io.BytesIO(z.read(n)) if z else str(p / n)
+                with rawpy.imread(src) as raw:
+                    yield k / self.fps, raw_to_half_rgb(raw)
+        finally:
+            if z:
+                z.close()
+
+    def __len__(self) -> int:
+        """Number of frames kept after the stride."""
+        return len(self._names()[:: self.stride])
 
 
 # ─── Statistics ───────────────────────────────────────────────────────────────
@@ -218,12 +247,17 @@ def frame_stats(frame: np.ndarray, masks: dict[str, np.ndarray], sat: float) -> 
     return out
 
 
-def extract(source, rois: dict[str, ROI | np.ndarray], max_frames: int | None = None):
+def extract(
+    source,
+    rois: dict[str, ROI | np.ndarray],
+    max_frames: int | None = None,
+    progress=None,
+):
     """Per-frame statistics of every ROI as a DataFrame (one row per frame kept).
 
     rois: name → (x, y, w, h) in full-resolution viewer pixels, or a boolean mask of
     the full-resolution frame. RawSequence frames are half resolution; ROIs and masks
-    are scaled to them.
+    are scaled to them. progress(k) is called after each frame, if given.
     """
     raw = isinstance(source, RawSequence)
     sat = 0.999 if raw else 254.5
@@ -239,6 +273,8 @@ def extract(source, rois: dict[str, ROI | np.ndarray], max_frames: int | None = 
                 else:
                     masks[name] = roi_mask(frame.shape[:2], r, scale)
         rows.append({"t_s": t, **frame_stats(frame, masks, sat)})
+        if progress is not None:
+            progress(k)
         if max_frames and k + 1 >= max_frames:
             break
     return pd.DataFrame(rows)

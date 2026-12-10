@@ -80,3 +80,35 @@ def measured_checker(names, spectra, cmf, illuminant, source: str) -> Checker:
     """
     Y = np.array([colour.tristimulus(wl, r, cmf, illuminant)[1] for wl, r in spectra])
     return Checker(names=list(names), Y=Y, rgb=None, source=source)
+
+
+# Integrating-sphere diffuse reflectance of the 2 × 2 tiles (JASCO, SCAB UPV/EHU,
+# 24 June 2025; specular component included), computed in reflect-lab_runs/03:
+# Y under D65 / CIE 1931 2°, and band means 600-700, 500-600, 400-500 nm as rough
+# stand-ins for the camera's R, G and B (a camera's real channels overlap more).
+JASCO_2X2_Y = (0.9205, 0.4007, 0.1687, 0.0444)
+JASCO_2X2_RGB_BANDS = (
+    (0.937, 0.921, 0.840),
+    (0.375, 0.403, 0.428),
+    (0.158, 0.170, 0.187),
+    (0.044, 0.044, 0.047),
+)
+
+
+def measured_lego_2x2() -> Checker:
+    """The four 2 × 2 grey tiles as measured with an integrating sphere (absolute)."""
+    return Checker(
+        names=list(LEGO_GREYS_SRGB),
+        Y=np.array(JASCO_2X2_Y),
+        rgb=np.array(JASCO_2X2_RGB_BANDS),
+        source=(
+            "JASCO integrating sphere, 2x2 tiles, SCAB UPV/EHU 2025-06-24, specular included; "
+            "Y for D65/CIE 1931 2deg; RGB = band means 600-700/500-600/400-500 nm"
+        ),
+    )
+
+
+REFERENCE_SETS = {
+    "LEGO 2×2, measured (sphere, 2025)": measured_lego_2x2,
+    "LEGO, Bartneck colour guide (paper's Table 1)": nominal_lego,
+}

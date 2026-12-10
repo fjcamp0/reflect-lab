@@ -1,0 +1,400 @@
+"""
+pipeline.py — one reflectance spectroelectrochemistry run, from configuration to results,
+with no user interface. app.py drives it; scripts and tests can too.
+
+Flow
+1. open_source(cfg)          video (MP4/MOV) or RAW sequence (DNG folder or zip)
+2. extract_stats(cfg)        per-frame mean R, G, B in every ROI (patches and electrodes)
+3. calibrate(stats, cfg)     transfer curve fitted ONCE on the first frames, then the
+                             per-channel gains (and offsets) refitted on EVERY frame with
+                             the curve fixed: illumination drift is corrected, the curve
+                             is not allowed to wander from frame to frame.
+4. reflectance(...)          electrode reflectance per channel, in the units of the
+                             checker references (absolute if the references are)
+5. couple(...)               electrochemical record, clock alignment, figures of merit
+6. bundle(...)               zip with CSVs, figures, config.yaml and manifest.yaml
+
+RAW sources are linear: the curve is fixed to 'linear' and only gains and offsets
+(flare) are fitted.
+
+Inputs:  Config; files on the local disk.
+Outputs: pandas DataFrames, TransferFit, matplotlib figures, zip bytes.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import io
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from reflectlab import checker, colour, echem, merit, transfer, video
+
+RAW_SUFFIXES = {".zip", ".dng"}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
+SCHEMA = 1
+
+
+@dataclass
+class Config:
+    """Everything a run needs; saved as config.yaml and reloadable."""
+
+    source: str = ""
+    fps: float | None = None  # RAW sequences: frame rate (default 30); videos: override
+    stride: int = 1
+    rois: dict[str, list[int]] = field(default_factory=dict)  # name → [x, y, w, h]
+    patches: list[str] = field(default_factory=list)  # checker patch names present
+    electrodes: list[str] = field(default_factory=list)  # ROI names to measure
+    reference_set: str = next(iter(checker.REFERENCE_SETS))
+    custom_Y: list[float] | None = None  # overrides the set's Y when given
+    per_channel_refs: bool = True
+    model: str = "auto"  # 'auto', a family ('srgb-type'...), or a standard ('rec709'...)
+    offset: bool = True
+    gains_per_frame: bool = True
+    calib_frames: int = 15
+    echem_path: str | None = None
+    current_unit: str = "µA"
+    area_cm2: float | None = None
+    scan_rate_V_s: float | None = None  # for CV exports without a time column
+    clock: str = "auto"  # 'auto' (match step times) or 'manual'
+    clock_offset_s: float = 0.0  # t_echem = t_optical + offset
+
+    def to_yaml(self) -> str:
+        """YAML text of the configuration."""
+        return yaml.safe_dump(
+            {"schema": SCHEMA, **asdict(self)}, sort_keys=False, allow_unicode=True
+        )
+
+    @classmethod
+    def from_yaml(cls, text: str) -> Config:
+        """Configuration from YAML text; unknown keys are ignored."""
+        d = yaml.safe_load(text) or {}
+        d.pop("schema", None)
+        known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+
+# ─── Sources ──────────────────────────────────────────────────────────────────
+
+
+def source_kind(path: str | Path) -> str:
+    """'raw' for a DNG folder/zip, 'video' for an encoded video file."""
+    p = Path(path)
+    if p.is_dir() or p.suffix.lower() in RAW_SUFFIXES:
+        return "raw"
+    if p.suffix.lower() in VIDEO_SUFFIXES:
+        return "video"
+    raise ValueError(f"{p.name}: not a video ({sorted(VIDEO_SUFFIXES)}) nor a DNG folder/zip")
+
+
+def open_source(cfg: Config):
+    """The frame source of a configuration."""
+    if source_kind(cfg.source) == "raw":
+        return video.RawSequence(Path(cfg.source), fps=cfg.fps or 30.0, stride=cfg.stride)
+    return video.EncodedVideo(Path(cfg.source), stride=cfg.stride)
+
+
+def source_info(cfg: Config) -> dict:
+    """Frames, fps and size of the source, as far as they can be known cheaply."""
+    src = open_source(cfg)
+    if isinstance(src, video.RawSequence):
+        names = src._names()
+        first = src.read(names[0])
+        return {
+            "kind": "raw",
+            "frames": len(names),
+            "fps": src.fps,
+            "width": 2 * first.shape[1],
+            "height": 2 * first.shape[0],
+        }
+    return {"kind": "video", **src.info()}
+
+
+def preview(cfg: Config, k: int = 0) -> tuple[np.ndarray, float]:
+    """(displayable uint8 RGB image of frame k, full-resolution pixels per image pixel).
+
+    RAW frames are shown with a grey-world balance and the sRGB curve, for display
+    only; measurements never use this image.
+    """
+    src = open_source(cfg)
+    if isinstance(src, video.RawSequence):
+        lin = src.read(src._names()[k])
+        lin = lin / np.maximum(np.percentile(lin, 99.5, axis=(0, 1)), 1e-6)
+        img = transfer.srgb_encode(np.clip(lin, 0, 1))
+        return (255 * img).astype(np.uint8), 2.0
+    return src.frame(k), 1.0
+
+
+# ─── Extraction and calibration ───────────────────────────────────────────────
+
+
+def extract_stats(cfg: Config, progress=None, max_frames: int | None = None) -> pd.DataFrame:
+    """Per-frame channel means of every ROI; values in [0, 1] (codes / 255 for video)."""
+    if not cfg.rois:
+        raise ValueError("no ROIs defined")
+    src = open_source(cfg)
+    rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
+    df = video.extract(src, rois, max_frames=max_frames, progress=progress)
+    if isinstance(src, video.EncodedVideo):
+        mean_cols = [c for c in df if c[-2:] in ("_R", "_G", "_B")]
+        df[mean_cols] = df[mean_cols] / 255.0
+        if cfg.fps:
+            df["t_s"] = np.arange(len(df)) * cfg.stride / cfg.fps
+    return df
+
+
+def reference_checker(cfg: Config) -> checker.Checker:
+    """The checker of the configuration, with custom Y applied when given."""
+    ch = checker.REFERENCE_SETS[cfg.reference_set]()
+    if cfg.custom_Y:
+        ch = checker.Checker(ch.names, np.array(cfg.custom_Y), None, "values typed by the user")
+    return ch
+
+
+def _patch_matrix(stats: pd.DataFrame, names: list[str], rows=slice(None)) -> np.ndarray:
+    """(n_frames, n_patch, 3) channel means of the named patches."""
+    cols = [[f"{n}_{c}" for c in "RGB"] for n in names]
+    return np.stack([stats.iloc[rows][c].to_numpy() for c in cols], axis=1)
+
+
+@dataclass
+class Calibration:
+    """Transfer curve and per-frame gains/offsets."""
+
+    fit: transfer.TransferFit
+    candidates: list[transfer.TransferFit]  # all models tried (auto), best first
+    gains: np.ndarray  # (n_frames, 3)
+    offsets: np.ndarray  # (n_frames, 3)
+    refs: np.ndarray  # (n_patch, 3) references used
+    patches: list[str]
+    kind: str  # 'raw' or 'video'
+
+
+def calibrate(stats: pd.DataFrame, cfg: Config) -> Calibration:
+    """Fit the transfer curve on the first frames, then the gains on every frame."""
+    if len(cfg.patches) < 3:
+        raise ValueError("at least three checker patches are needed to fit a curve")
+    ch = reference_checker(cfg)
+    idx = [ch.names.index(p) for p in cfg.patches]
+    ref_all = ch.reference(cfg.per_channel_refs)
+    refs = ref_all[idx] if ref_all.ndim == 2 else np.repeat(ref_all[idx][:, None], 3, axis=1)
+    P = _patch_matrix(stats, cfg.patches)
+    V0 = P[: max(1, cfg.calib_frames)].mean(axis=0)
+    kind = source_kind(cfg.source)
+
+    if kind == "raw":
+        candidates = [transfer.fit_standard(V0, refs, "linear", cfg.offset)]
+    elif cfg.model == "auto":
+        candidates = transfer.compare_models(V0, refs, cfg.offset)
+        finite = [f for f in candidates if np.isfinite(f.aicc)]
+        candidates = sorted(finite, key=lambda f: f.aicc) + [
+            f for f in candidates if not np.isfinite(f.aicc)
+        ]
+    elif cfg.model in transfer.FAMILIES:
+        candidates = [transfer.fit_family(V0, refs, cfg.model, cfg.offset)]
+    else:
+        candidates = [transfer.fit_standard(V0, refs, cfg.model, cfg.offset)]
+    fit = candidates[0]
+
+    n = len(stats)
+    if cfg.gains_per_frame:
+        g, o = np.empty((n, 3)), np.empty((n, 3))
+        for k in range(n):
+            L = fit.decode(P[k])
+            g[k], o[k], _ = transfer._gains(L, refs, cfg.offset)
+    else:
+        g, o = np.tile(fit.gains, (n, 1)), np.tile(fit.offsets, (n, 1))
+    return Calibration(fit, candidates, g, o, refs, list(cfg.patches), kind)
+
+
+def reflectance(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFrame:
+    """Electrode reflectance per channel, in reference units, plus Y.
+
+    R_c(t) = (decode(V_c(t)) − o_c(t)) / g_c(t). With per-channel references Y is the
+    sRGB-weighted sum of the three channels, a luminance-like figure; with luminance
+    references every channel is already on the Y scale.
+    """
+    out = pd.DataFrame({"t_s": stats.t_s})
+    for e in cfg.electrodes:
+        V = stats[[f"{e}_{c}" for c in "RGB"]].to_numpy()
+        R = (cal.fit.decode(V) - cal.offsets) / cal.gains
+        for j, c in enumerate("RGB"):
+            out[f"{e}_R{c}"] = R[:, j]
+            out[f"{e}_enc{c}"] = V[:, j]  # as recorded, for comparison
+        out[f"{e}_Y"] = colour.luminance(R)
+        out[f"{e}_sat"] = stats[f"{e}_sat"]
+    return out
+
+
+# ─── Electrochemistry ─────────────────────────────────────────────────────────
+
+
+def load_echem(cfg: Config, data: bytes | None = None, name: str | None = None) -> echem.EChem:
+    """Read the electrochemical file (from disk, or from uploaded bytes)."""
+    if data is not None:
+        import tempfile
+
+        # The readers take paths; an uploaded file is written to a temporary one.
+        suffix = Path(name or "upload.csv").suffix
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as fh:
+            fh.write(data)
+            path = Path(fh.name)
+    else:
+        path = Path(cfg.echem_path)
+    e = echem.read(path, cfg.current_unit)
+    if e.t is None and cfg.scan_rate_V_s:
+        e = echem.with_time_from_scan_rate(e, cfg.scan_rate_V_s)
+    return e
+
+
+def align_clock(t_opt, signal, e: echem.EChem) -> tuple[float, np.ndarray, np.ndarray]:
+    """(offset, optical steps, echem steps) with t_echem = t_optical + offset.
+
+    Steps are found in both records; the offset is the median difference between
+    each optical step and the echem step nearest to it after a first alignment on
+    the first steps. Needs a potential-step record.
+    """
+    if e.t is None:
+        raise ValueError("the electrochemical record has no time axis")
+    sw_e = merit.detect_switches(e.t, e.I)
+    sw_o = merit.detect_switches_optical(t_opt, signal)
+    if not len(sw_e) or not len(sw_o):
+        raise ValueError("no steps found in one of the records; set the offset by hand")
+    best = None
+    # Try aligning each of the first optical steps on each of the first echem steps.
+    for i in range(min(3, len(sw_o))):
+        for j in range(min(3, len(sw_e))):
+            off = sw_e[j] - sw_o[i]
+            d = np.array([np.min(np.abs(sw_e - (s + off))) for s in sw_o])
+            score = np.median(d)
+            if best is None or score < best[0]:
+                best = (score, off)
+    off = best[1]
+    pairs = [(s, sw_e[np.argmin(np.abs(sw_e - (s + off)))]) for s in sw_o]
+    off = float(np.median([b - a for a, b in pairs]))
+    return off, sw_o, sw_e
+
+
+def step_merit(
+    refl: pd.DataFrame, cfg: Config, e: echem.EChem | None, offset: float, switches_opt=None
+) -> pd.DataFrame:
+    """Figures of merit of every electrode and channel (R, G, B, Y) per step."""
+    rows = []
+    t = refl.t_s.to_numpy()
+    for el in cfg.electrodes:
+        base = refl[f"{el}_RR"].to_numpy()
+        if e is not None and e.t is not None:
+            sw = merit.detect_switches(e.t, e.I) - offset  # on the optical clock
+            sw = sw[(sw > t[0]) & (sw < t[-1])]
+            t_ec, I = e.t - offset, e.I
+        else:
+            sw = (
+                switches_opt if switches_opt is not None else merit.detect_switches_optical(t, base)
+            )
+            t_ec, I = None, None
+        for c in ("RR", "RG", "RB", "Y"):
+            st = merit.step_response(t, refl[f"{el}_{c}"], sw, t_ec, I, cfg.area_cm2)
+            st.insert(0, "channel", c.replace("R", "", 1) if c != "Y" else "Y")
+            st.insert(0, "electrode", el)
+            rows.append(st)
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+
+
+def cv_table(refl: pd.DataFrame, cfg: Config, e: echem.EChem, offset: float) -> pd.DataFrame:
+    """Optical channels against potential for a CV: E and I interpolated at frame times."""
+    if e.t is None or e.E is None:
+        raise ValueError("a CV needs time and potential; give the scan rate if time is missing")
+    t = refl.t_s.to_numpy() + offset
+    m = (t >= e.t[0]) & (t <= e.t[-1])
+    out = refl.loc[m].copy()
+    out["t_echem_s"] = t[m]
+    out["E_V"] = np.interp(t[m], e.t, e.E)
+    out["I_A"] = np.interp(t[m], e.t, e.I)
+    for el in cfg.electrodes:
+        for c in ("RR", "RG", "RB", "Y"):
+            out[f"{el}_dOD_dt_{c}"] = merit.optical_derivative(out.t_s, out[f"{el}_{c}"])
+    return out
+
+
+# ─── Results bundle ───────────────────────────────────────────────────────────
+
+
+def file_fingerprint(path: Path, chunk: int = 8 << 20) -> dict:
+    """Size and SHA-256 of the file, or of its first and last 8 MiB when it is large.
+
+    Videos of several GB would take minutes to hash in full; the partial hash still
+    tells one recording from another, and says that it is partial.
+    """
+    p = Path(path)
+    if p.is_dir():
+        files = sorted(f for f in p.iterdir() if f.is_file())
+        h = hashlib.sha256()
+        for f in files:
+            h.update(f.name.encode())
+            h.update(str(f.stat().st_size).encode())
+        return {"path": str(p), "files": len(files), "sha256_of_names_and_sizes": h.hexdigest()}
+    size = p.stat().st_size
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        if size <= 2 * chunk:
+            h.update(fh.read())
+            kind = "sha256"
+        else:
+            h.update(fh.read(chunk))
+            fh.seek(-chunk, 2)
+            h.update(fh.read(chunk))
+            kind = "sha256_first_and_last_8MiB"
+    return {"path": str(p), "bytes": size, kind: h.hexdigest()}
+
+
+def manifest(
+    cfg: Config, cal: Calibration | None, e: echem.EChem | None, offset: float | None
+) -> dict:
+    """What was run, on what, with what result: enough to repeat it."""
+    from reflectlab import __version__
+
+    m = {
+        "reflect_lab_version": __version__,
+        "created_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "source": file_fingerprint(Path(cfg.source)),
+        "references": reference_checker(cfg).source,
+    }
+    if cal is not None:
+        f = cal.fit
+        m["transfer"] = {
+            "model": f.model,
+            "gamma": round(float(f.gamma), 4),
+            "gamma_ci95": [round(float(v), 4) for v in f.gamma_ci95] if f.gamma_ci95 else None,
+            "offset_fitted": cfg.offset,
+            "rmse_reference_units": round(float(f.rmse), 5),
+            "fitted_on_frames": cfg.calib_frames,
+            "gains_per_frame": cfg.gains_per_frame,
+            "warnings": f.warnings,
+        }
+    if e is not None:
+        m["echem"] = {k: v for k, v in e.meta.items() if isinstance(v, (str, int, float, bool))}
+        if cfg.echem_path:
+            m["echem"]["file"] = file_fingerprint(Path(cfg.echem_path))
+        m["clock_offset_s"] = offset
+    return m
+
+
+def bundle(
+    cfg: Config, tables: dict[str, pd.DataFrame], figures: dict[str, bytes], man: dict
+) -> bytes:
+    """Zip of results: CSV tables, PNG figures, config.yaml, manifest.yaml."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, df in tables.items():
+            z.writestr(f"{name}.csv", df.to_csv(index=False))
+        for name, png in figures.items():
+            z.writestr(f"{name}.png", png)
+        z.writestr("config.yaml", cfg.to_yaml())
+        z.writestr("manifest.yaml", yaml.safe_dump(man, sort_keys=False, allow_unicode=True))
+    return buf.getvalue()

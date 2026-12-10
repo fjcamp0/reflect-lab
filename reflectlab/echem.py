@@ -201,6 +201,20 @@ def from_spelec(path: Path, current_unit: str = "µA") -> EChem:
     return EChem(t=None, E=ec.x, I=ec.y * scale, technique="CV", meta=meta, optical=optical)
 
 
+def with_time_from_scan_rate(e: EChem, scan_rate_V_s: float) -> EChem:
+    """A CV without a time column (DropView export) with t rebuilt from the scan rate.
+
+    t accumulates |ΔE| / v from the first point, which holds for a linear sweep at
+    constant rate. Records the assumption in meta.
+    """
+    if e.E is None:
+        raise ValueError("no potential column to rebuild time from")
+    dt = np.abs(np.diff(e.E)) / scan_rate_V_s
+    t = np.concatenate([[0.0], np.cumsum(dt)])
+    meta = {**e.meta, "time_rebuilt_from_scan_rate_V_s": scan_rate_V_s}
+    return EChem(t=t, E=e.E, I=e.I, technique=e.technique, meta=meta, optical=e.optical)
+
+
 # ─── PalmSens and generic exports ─────────────────────────────────────────────
 
 

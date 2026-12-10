@@ -1,0 +1,589 @@
+"""
+app.py — reflect-lab: reflectance spectroelectrochemistry from video, with a LEGO
+luminance checker and the electrochemical record of the same experiment.
+
+Run with `uv run streamlit run app.py` (or the start.* launchers). Everything runs on
+this computer; videos are opened from their path, not uploaded.
+
+Tabs follow the work: 1 Source → 2 Regions → 3 Checker → 4 Electrochemistry → 5 Analysis.
+All the calculation lives in reflectlab.pipeline; this file only collects choices and
+shows results.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+from PIL import Image, ImageDraw
+from streamlit_image_coordinates import streamlit_image_coordinates
+
+from reflectlab import __version__, checker, merit, pipeline, plots, transfer
+
+HERE = Path(__file__).parent
+st.set_page_config(
+    page_title="reflect-lab", page_icon=str(HERE / "assets/bcmaterials_symbol.png"), layout="wide"
+)
+ss = st.session_state
+
+# ─── State ────────────────────────────────────────────────────────────────────
+
+DEFAULTS = {
+    "cfg": pipeline.Config(),
+    "stats": None,  # per-frame ROI statistics of the last extraction
+    "stats_key": None,  # what those statistics were computed from
+    "cal": None,
+    "refl": None,
+    "echem": None,
+    "echem_name": None,
+    "offset": 0.0,
+    "steps": None,
+    "drag_t": None,
+    "preview_k": 0,
+}
+for k, v in DEFAULTS.items():
+    ss.setdefault(k, v)
+cfg: pipeline.Config = ss.cfg
+
+ROI_COLOURS = {  # outline colour per region kind
+    "white": (13, 82, 160),
+    "medium_stone_grey": (13, 82, 160),
+    "dark_stone_grey": (13, 82, 160),
+    "black": (13, 82, 160),
+}
+ELECTRODE_COLOUR = (250, 140, 30)
+
+
+def stats_key() -> tuple:
+    """What the cached statistics depend on: source, stride, fps and ROIs."""
+    return (
+        cfg.source,
+        cfg.stride,
+        cfg.fps,
+        tuple(sorted((k, tuple(v)) for k, v in cfg.rois.items())),
+    )
+
+
+def invalidate():
+    """Drop results that no longer match the configuration."""
+    ss.cal = ss.refl = ss.steps = None
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def cached_preview(source: str, fps, k: int):
+    """Preview image of frame k and its scale (cached per source and frame)."""
+    c = pipeline.Config(source=source, fps=fps)
+    return pipeline.preview(c, k)
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def cached_info(source: str, fps):
+    """Source information (cached)."""
+    return pipeline.source_info(pipeline.Config(source=source, fps=fps))
+
+
+def draw_rois(img: np.ndarray, scale: float, highlight: str | None) -> Image.Image:
+    """Preview with every ROI outlined and labelled; the selected one drawn thicker."""
+    out = Image.fromarray(img).convert("RGB")
+    d = ImageDraw.Draw(out)
+    lw = max(2, round(max(out.size) / 350))
+    for name, (x, y, w, h) in cfg.rois.items():
+        col = ROI_COLOURS.get(name, ELECTRODE_COLOUR)
+        box = [x / scale, y / scale, (x + w) / scale, (y + h) / scale]
+        d.rectangle(box, outline=col, width=lw * (2 if name == highlight else 1))
+        d.text((box[0] + 3, box[1] + 2), name, fill=col)
+    return out
+
+
+def display_width(img: np.ndarray) -> int | str:
+    """Portrait previews at a fixed width so they do not fill several screens."""
+    return 420 if img.shape[0] > img.shape[1] else "stretch"
+
+
+# ─── Sidebar ──────────────────────────────────────────────────────────────────
+
+with st.sidebar:
+    st.image(str(HERE / "assets/bcmaterials_logo.png"), width=200)
+    st.markdown(
+        f"**reflect-lab** {__version__}  \nReflectance spectroelectrochemistry "
+        "from video, with a LEGO luminance checker."
+    )
+    st.divider()
+    st.markdown("**Configuration**")
+    st.download_button(
+        "Save configuration (YAML)",
+        cfg.to_yaml(),
+        "reflectlab_config.yaml",
+        on_click="ignore",
+        width="stretch",
+    )
+    up = st.file_uploader("Load a configuration", type=["yaml", "yml"], key="cfg_up")
+    if up is not None and ss.get("cfg_loaded") != up.file_id:
+        ss.cfg = pipeline.Config.from_yaml(up.getvalue().decode("utf-8"))
+        ss.cfg_loaded = up.file_id
+        invalidate()
+        st.rerun()
+    if st.button("Start over", width="stretch"):
+        for k in list(ss.keys()):
+            del ss[k]
+        st.rerun()
+
+tabs = st.tabs(
+    ["1 · Source", "2 · Regions", "3 · Checker", "4 · Electrochemistry", "5 · Analysis", "About"]
+)
+
+# ─── 1 · Source ───────────────────────────────────────────────────────────────
+
+with tabs[0]:
+    st.markdown(
+        "Give the **full path** of the recording on this computer: an encoded video "
+        "(MP4, MOV), or the RAW frames of a RAW video as a folder or zip of DNG files."
+    )
+    path = st.text_input("Recording", cfg.source, placeholder=r"C:\...\experiment.mp4")
+    path = path.strip().strip('"')
+    if path != cfg.source:
+        cfg.source = path
+        invalidate()
+    info = None
+    if cfg.source:
+        p = Path(cfg.source)
+        if not p.exists():
+            st.error("That path does not exist on this computer.")
+        else:
+            try:
+                kind = pipeline.source_kind(p)
+                c1, c2 = st.columns(2)
+                if kind == "raw":
+                    fps = c1.number_input(
+                        "Frame rate of the RAW sequence (frames/s)",
+                        0.1,
+                        240.0,
+                        float(cfg.fps or 30.0),
+                        help="DNG frames carry no time stamp; time = frame number / this rate.",
+                    )
+                    if fps != cfg.fps:
+                        cfg.fps = fps
+                        invalidate()
+                stride = c2.number_input(
+                    "Use one frame in",
+                    1,
+                    100,
+                    int(cfg.stride),
+                    help="1 = every frame. Larger values make long recordings faster to analyse.",
+                )
+                if stride != cfg.stride:
+                    cfg.stride = int(stride)
+                    invalidate()
+                with st.spinner("Reading the recording…"):
+                    info = cached_info(cfg.source, cfg.fps)
+                st.success(
+                    f"{'RAW sequence (linear)' if kind == 'raw' else 'Encoded video'} · "
+                    f"{info['frames']} frames · {info['fps']:.3f} frames/s · "
+                    f"{info['width']} × {info['height']} px"
+                )
+                if kind == "video":
+                    st.info(
+                        "Encoded video: the app writes a transfer curve (gamma) into every "
+                        "frame. The checker in tab 3 is used to undo it. If the app could "
+                        "record RAW, prefer the RAW frames."
+                    )
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+
+# ─── 2 · Regions ──────────────────────────────────────────────────────────────
+
+with tabs[1]:
+    if not cfg.source or not Path(cfg.source).exists():
+        st.info("Choose a recording in tab 1 first.")
+    else:
+        info = cached_info(cfg.source, cfg.fps)
+        ref_names = checker.REFERENCE_SETS[cfg.reference_set]().names
+        left, right = st.columns([1, 2])
+        with left:
+            ss.preview_k = st.slider(
+                "Frame shown",
+                0,
+                max(info["frames"] - 1, 0),
+                int(ss.preview_k),
+                help="Draw on a frame where every region is clearly visible.",
+            )
+            electrodes = [n for n in cfg.rois if n not in ref_names]
+            options = ref_names + electrodes + ["＋ new electrode region"]
+            target = st.radio(
+                "Region to draw", options, key="target", format_func=lambda n: n.replace("_", " ")
+            )
+            if target == "＋ new electrode region":
+                new = st.text_input("Name of the new region", "WE")
+                target = new.strip() or "WE"
+            st.caption(
+                "Drag a rectangle on the image. The checker tiles go from white to "
+                "black; draw well inside each tile, away from its edges and from "
+                "reflections."
+            )
+        with right:
+            img, scale = cached_preview(cfg.source, cfg.fps, int(ss.preview_k))
+            shown = draw_rois(img, scale, target)
+            val = streamlit_image_coordinates(
+                shown, key="roi_drag", click_and_drag=True, width=display_width(img)
+            )
+            if val and val.get("unix_time") != ss.drag_t and val.get("x1") != val.get("x2"):
+                ss.drag_t = val["unix_time"]
+                k = scale * img.shape[1] / val["width"]  # displayed px → full-resolution px
+                x0, x1 = sorted((val["x1"], val["x2"]))
+                y0, y1 = sorted((val["y1"], val["y2"]))
+                cfg.rois[target] = [
+                    round(x0 * k),
+                    round(y0 * k),
+                    max(2, round((x1 - x0) * k)),
+                    max(2, round((y1 - y0) * k)),
+                ]
+                invalidate()
+                st.rerun()
+
+        if cfg.rois:
+            st.markdown("**Regions** (full-resolution pixels; edit the numbers or tick to delete)")
+            table = pd.DataFrame(
+                [
+                    {"region": n, "x": r[0], "y": r[1], "w": r[2], "h": r[3], "delete": False}
+                    for n, r in cfg.rois.items()
+                ]
+            )
+            edited = st.data_editor(table, hide_index=True, disabled=["region"], key="roi_table")
+            new_rois = {
+                r.region: [int(r.x), int(r.y), int(r.w), int(r.h)]
+                for r in edited.itertuples()
+                if not r.delete
+            }
+            if new_rois != cfg.rois:
+                cfg.rois = new_rois
+                invalidate()
+                st.rerun()
+        cfg.patches = [n for n in ref_names if n in cfg.rois]
+        cfg.electrodes = [n for n in cfg.rois if n not in ref_names]
+        if cfg.rois and len(cfg.patches) < 3:
+            st.warning("Draw at least three checker tiles (four is better) to fit the curve.")
+        if cfg.rois and not cfg.electrodes:
+            st.warning("Add at least one electrode region.")
+
+# ─── 3 · Checker ──────────────────────────────────────────────────────────────
+
+with tabs[2]:
+    c1, c2 = st.columns(2)
+    with c1:
+        rs = st.selectbox(
+            "Reference values of the tiles",
+            list(checker.REFERENCE_SETS),
+            index=list(checker.REFERENCE_SETS).index(cfg.reference_set),
+        )
+        if rs != cfg.reference_set:
+            cfg.reference_set, cfg.custom_Y = rs, None
+            invalidate()
+        ch = checker.REFERENCE_SETS[cfg.reference_set]()
+        st.caption(ch.source)
+        ref_tab = pd.DataFrame({"tile": ch.names, "Y": ch.Y})
+        if ch.rgb is not None:
+            ref_tab[["R", "G", "B"]] = ch.rgb
+        st.dataframe(ref_tab.round(4), hide_index=True)
+        per = st.checkbox(
+            "Use a reference per channel (R, G, B) when the set has one",
+            cfg.per_channel_refs,
+            help="The LEGO greys are not perfectly neutral; "
+            "per-channel references take that into account.",
+        )
+        if per != cfg.per_channel_refs:
+            cfg.per_channel_refs = per
+            invalidate()
+    with c2:
+        raw = (
+            bool(cfg.source)
+            and Path(cfg.source).exists()
+            and pipeline.source_kind(cfg.source) == "raw"
+        )
+        if raw:
+            st.info(
+                "RAW frames are linear: no curve is fitted, only a gain per channel "
+                "(and an offset for flare)."
+            )
+        else:
+            models = ["auto"] + list(transfer.FAMILIES) + list(transfer.STANDARDS)
+            labels = {
+                "auto": "Automatic: fit them all, keep the best (AICc)",
+                "power": "Power law, γ fitted",
+                "srgb-type": "sRGB shape, γ fitted",
+                "rec709-type": "Rec. 709 shape, γ fitted",
+                "linear": "Linear (no curve)",
+                "srgb": "sRGB standard (fixed)",
+                "rec709": "Rec. 709 standard (fixed)",
+                "bt1886": "BT.1886, γ = 2.4 (fixed)",
+            }
+            m = st.selectbox(
+                "Transfer curve", models, index=models.index(cfg.model), format_func=labels.get
+            )
+            if m != cfg.model:
+                cfg.model = m
+                invalidate()
+        off = st.checkbox(
+            "Fit an offset (flare, gloss of the tiles)",
+            cfg.offset,
+            help="Recommended. The black tile's apparent reflectance depends on "
+            "how its gloss is lit; an offset absorbs it.",
+        )
+        gpf = st.checkbox(
+            "Refit the gains on every frame (corrects lamp drift)", cfg.gains_per_frame
+        )
+        nf = st.number_input("Frames averaged to fit the curve", 1, 500, int(cfg.calib_frames))
+        if (off, gpf, nf) != (cfg.offset, cfg.gains_per_frame, cfg.calib_frames):
+            cfg.offset, cfg.gains_per_frame, cfg.calib_frames = off, gpf, int(nf)
+            invalidate()
+
+    ready = bool(cfg.source) and len(cfg.patches) >= 3
+    if st.button("Fit on the first frames", type="primary", disabled=not ready):
+        sub = pipeline.Config(
+            **{**cfg.__dict__, "rois": {k: cfg.rois[k] for k in cfg.patches}, "electrodes": []}
+        )
+        with st.spinner("Reading the first frames…"):
+            st_first = pipeline.extract_stats(sub, max_frames=cfg.calib_frames)
+            ss.preview_cal = pipeline.calibrate(st_first, sub)
+    cal = ss.get("preview_cal")
+    if cal is not None:
+        rows = [
+            {
+                "model": f.model,
+                "γ": f.gamma if f.a is not None else None,
+                "γ 95 % interval": (
+                    f"{f.gamma_ci95[0]:.2f}–{f.gamma_ci95[1]:.2f}" if f.gamma_ci95 else ""
+                ),
+                "RMS error (% reflectance)": 100 * f.rmse,
+                "AICc": f.aicc,
+            }
+            for f in cal.candidates
+        ]
+        st.markdown(
+            f"**Chosen: {cal.fit.model}**"
+            + (f", γ = {cal.fit.gamma:.2f}" if cal.fit.a is not None else "")
+        )
+        st.dataframe(pd.DataFrame(rows).round(3), hide_index=True)
+        for w in cal.fit.warnings:
+            st.warning(w)
+        a, b = st.columns([2, 1])
+        a.pyplot(plots.calibration(cal))
+        b.pyplot(plots.profile(cal))
+
+# ─── 4 · Electrochemistry ─────────────────────────────────────────────────────
+
+with tabs[3]:
+    st.markdown(
+        "Optional. The electrochemical record of the same experiment: a PalmSens "
+        "`.pssession`, a SPELEC/DropView CSV, or the text export of any potentiostat."
+    )
+    c1, c2, c3 = st.columns(3)
+    unit = c1.selectbox(
+        "Current unit in the file (if it does not say)",
+        ["µA", "mA", "A", "nA"],
+        index=["µA", "mA", "A", "nA"].index(cfg.current_unit),
+    )
+    area = c2.number_input(
+        "Electrode area / cm² (0 = unknown)", 0.0, 100.0, float(cfg.area_cm2 or 0.0), format="%.4f"
+    )
+    rate = c3.number_input(
+        "Scan rate / V s⁻¹ (only for CVs without a time column)",
+        0.0,
+        10.0,
+        float(cfg.scan_rate_V_s or 0.0),
+        format="%.4f",
+    )
+    cfg.current_unit, cfg.area_cm2 = unit, (area or None)
+    cfg.scan_rate_V_s = rate or None
+    upe = st.file_uploader("Electrochemical file", type=["pssession", "csv", "txt", "dat"])
+    if upe is not None and ss.echem_name != upe.name:
+        try:
+            ss.echem = pipeline.load_echem(cfg, upe.getvalue(), upe.name)
+            ss.echem_name = upe.name
+            cfg.echem_path = None
+            ss.steps = None
+        except (ValueError, KeyError) as exc:
+            st.error(f"Could not read {upe.name}: {exc}")
+    e = ss.echem
+    if e is not None:
+        st.success(
+            f"{ss.echem_name}: {e.technique}, {e.I.size} points"
+            + (
+                ", time rebuilt from the scan rate"
+                if "time_rebuilt_from_scan_rate_V_s" in e.meta
+                else ""
+            )
+        )
+        if e.meta.get("current_unit_assumed"):
+            st.caption(f"The file does not state the current unit; {unit} assumed.")
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots(figsize=(7, 2.6))
+        if e.t is not None:
+            ax.plot(e.t, e.I * 1e3, color=plots.BLUE, lw=0.8)
+            ax.set_xlabel("t / s")
+            if e.technique == "CA":
+                sw = merit.detect_switches(e.t, e.I)
+                for s in sw:
+                    ax.axvline(s, color=plots.ORANGE, lw=0.6)
+                st.caption(f"{len(sw)} potential steps found in the current.")
+        else:
+            ax.plot(e.E, e.I * 1e3, color=plots.BLUE, lw=0.8)
+            ax.set_xlabel("E / V")
+            st.warning(
+                "This CV has no time column: give the scan rate above and load the "
+                "file again to align it with the video."
+            )
+        ax.set_ylabel("I / mA")
+        fig.tight_layout()
+        st.pyplot(fig)
+        if st.button("Remove the electrochemical file"):
+            ss.echem = ss.echem_name = None
+            st.rerun()
+
+# ─── 5 · Analysis ─────────────────────────────────────────────────────────────
+
+with tabs[4]:
+    problems = []
+    if not cfg.source:
+        problems.append("no recording (tab 1)")
+    if len(cfg.patches) < 3:
+        problems.append("fewer than three checker tiles (tab 2)")
+    if not cfg.electrodes:
+        problems.append("no electrode region (tab 2)")
+    if problems:
+        st.info("Before running: " + "; ".join(problems) + ".")
+    run = st.button("Run the analysis", type="primary", disabled=bool(problems))
+    if run:
+        if ss.stats is None or ss.stats_key != stats_key():
+            n = len(pipeline.open_source(cfg))
+            bar = st.progress(0.0, text="Reading frames…")
+
+            def tick(k, n=n, bar=bar):
+                if k % 10 == 0 or k == n - 1:
+                    bar.progress(min(1.0, (k + 1) / n), text=f"Reading frames… {k + 1}/{n}")
+
+            ss.stats = pipeline.extract_stats(cfg, progress=tick)
+            ss.stats_key = stats_key()
+            bar.empty()
+        ss.cal = pipeline.calibrate(ss.stats, cfg)
+        ss.refl = pipeline.reflectance(ss.stats, ss.cal, cfg)
+        ss.steps = None
+
+    if ss.refl is not None:
+        refl, cal, e = ss.refl, ss.cal, ss.echem
+        f = cal.fit
+        st.markdown(
+            f"**Curve: {f.model}**"
+            + (f", γ = {f.gamma:.2f}" if f.a is not None else "")
+            + f" · RMS error on the tiles {100 * f.rmse:.2f} % reflectance"
+        )
+        for w in f.warnings:
+            st.warning(w)
+        for el in cfg.electrodes:
+            sat = refl[f"{el}_sat"].max()
+            if sat > 0.001:
+                st.warning(
+                    f"{el}: up to {100 * sat:.1f} % of its pixels are saturated in some "
+                    "frames. Those frames under-report the reflectance."
+                )
+
+        # Clock between video and potentiostat.
+        steps_opt = None
+        if e is not None and e.t is not None:
+            c1, c2 = st.columns([1, 2])
+            mode = c1.radio(
+                "Clock alignment",
+                ["automatic (step times)", "by hand"],
+                index=0 if cfg.clock == "auto" else 1,
+            )
+            cfg.clock = "auto" if mode.startswith("auto") else "manual"
+            if cfg.clock == "auto" and e.technique == "CA":
+                try:
+                    off, steps_opt, _ = pipeline.align_clock(
+                        refl.t_s, refl[f"{cfg.electrodes[0]}_RR"], e
+                    )
+                    cfg.clock_offset_s = off
+                    c2.success(f"t_potentiostat = t_video + {off:.3f} s")
+                except ValueError as exc:
+                    c2.error(str(exc))
+            else:
+                cfg.clock_offset_s = c2.number_input(
+                    "t_potentiostat − t_video / s",
+                    -1e5,
+                    1e5,
+                    float(cfg.clock_offset_s),
+                    step=0.05,
+                    format="%.3f",
+                )
+        ss.offset = cfg.clock_offset_s if e is not None else 0.0
+
+        st.pyplot(plots.traces(refl, cfg.electrodes, e, ss.offset))
+
+        figures, tables = {}, {"reflectance": refl, "frame_stats": ss.stats}
+        if e is not None and e.technique == "CV" and e.t is not None:
+            cvt = pipeline.cv_table(refl, cfg, e, ss.offset)
+            tables["cv"] = cvt
+            fig = plots.cv(cvt, cfg.electrodes)
+            st.pyplot(fig)
+            figures["cv"] = plots.fig_png(fig)
+        else:
+            steps = pipeline.step_merit(refl, cfg, e, ss.offset, steps_opt)
+            if not steps.empty:
+                tables["steps"] = steps
+                summ = steps.groupby(["electrode", "channel", "process"])[
+                    [
+                        c
+                        for c in ("CR", "dOD", "t90_s", "t95_s", "tau_s", "Q_C", "eta_cm2_C")
+                        if c in steps
+                    ]
+                ].agg(["mean", "std"])
+                summ.columns = [f"{a} {b}" for a, b in summ.columns]
+                summ = summ.reset_index()
+                tables["summary"] = summ
+                st.markdown("**Figures of merit** (mean and SD over the steps)")
+                st.dataframe(summ.round(3), hide_index=True)
+                with st.expander("Every step"):
+                    st.dataframe(steps.round(4), hide_index=True)
+                if "eta_cm2_C" in steps:
+                    st.caption(
+                        "η from reflectance: the light crosses the film twice, so it is "
+                        "not directly comparable with η measured in transmission."
+                    )
+
+        figures["traces"] = plots.fig_png(plots.traces(refl, cfg.electrodes, e, ss.offset))
+        figures["calibration"] = plots.fig_png(plots.calibration(cal))
+        figures["gamma_profile"] = plots.fig_png(plots.profile(cal))
+        man = pipeline.manifest(cfg, cal, e, ss.offset if e is not None else None)
+        st.download_button(
+            "Download results (zip: CSV, figures, configuration, manifest)",
+            pipeline.bundle(cfg, tables, figures, man),
+            "reflectlab_results.zip",
+            on_click="ignore",
+            type="primary",
+        )
+
+# ─── About ────────────────────────────────────────────────────────────────────
+
+with tabs[5]:
+    st.markdown("""
+**What it does.** Reflectance of an electrode over time, from a phone or camera video,
+coupled to the potentiostat record of the same experiment.
+
+**Why the checker.** Encoded video (MP4) is not linear in light: the app applies a
+transfer curve ("gamma"), white balance and a colour matrix. Grey tiles of known
+reflectance in the same frame let the curve be fitted and undone, frame by frame. RAW
+frames are linear and need only a gain per channel.
+
+**What it does not undo.** The colour matrix mixes the camera channels; in encoded video
+a channel (often blue) can show changes the sensor never saw. Prefer RAW, and treat
+channel-by-channel kinetics from encoded video with caution.
+
+**Method.** The curve is fitted by least squares on all tiles and channels at once, with one
+gain per channel and an optional offset, and chosen by AICc. It is fitted once on the first
+frames; the gains are refitted on every frame. Velasco et al. (Electrochim. Acta, 2025)
+introduced the LEGO checker; this app refits it and uses measured tile reflectances.
+
+Code: Apache 2.0. Logos: trademarks of their owners, not covered by the licence.
+""")
