@@ -68,6 +68,37 @@ def detect_switches(t, I, jump_factor: float = 20.0, min_gap_s: float | None = N
     return np.array(keep)
 
 
+def detect_switches_optical(t, signal, smooth_pts: int = 5, rel_threshold: float = 0.25,
+                            min_gap_s: float = 2.0):
+    """Step times from the optical trace alone, for videos without an electrochemical file.
+
+    The signal is smoothed, its derivative taken, and every run where |dy/dt| exceeds
+    `rel_threshold` of its largest value is one step. The step time is the start of
+    the run, moved back to where the derivative first rose above 5 % of the run's peak,
+    so that it marks the onset of the change rather than its fastest point. Use the
+    potentiostat's switch times instead whenever they are available.
+    """
+    t, y = np.asarray(t, float), np.asarray(signal, float)
+    if smooth_pts > 1:
+        y = np.convolve(y, np.ones(smooth_pts) / smooth_pts, mode="same")
+    d = np.abs(np.gradient(y, t))
+    d[: smooth_pts] = d[-smooth_pts:] = 0  # edge effects of the moving average
+    on = d > rel_threshold * d.max()
+    starts = np.flatnonzero(on[1:] & ~on[:-1]) + 1
+    times = []
+    for s in starts:
+        e = s
+        while e < d.size and on[e]:
+            e += 1
+        peak = d[s:e].max()
+        k = s
+        while k > 0 and d[k - 1] > 0.05 * peak:
+            k -= 1
+        if not times or t[k] - times[-1] >= min_gap_s:
+            times.append(float(t[k]))
+    return np.array(times)
+
+
 def _first_order(t, r_inf, r0, tau, ts):
     """First-order approach to r_inf from r0, starting at ts."""
     return r_inf + (r0 - r_inf) * np.exp(-np.clip(t - ts, 0, None) / tau)
