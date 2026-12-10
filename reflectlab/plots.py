@@ -44,10 +44,24 @@ def calibration(cal):
         )
     axs[0].axhline(0, color=GREY, lw=0.6)
     axs[0].set_xlabel("reference reflectance")
-    axs[0].set_ylabel("residual / % reflectance")
+    axs[0].set_ylabel(
+        "leave-one-out error / % reflectance"
+        if f.curves is not None
+        else "residual / % reflectance"
+    )
     axs[0].legend(fontsize=7)
     axs[1].set_xlabel("reference reflectance")
     axs[1].set_ylabel("decoded patch value")
+    if f.curves is not None:
+        # Draw the interpolated curves themselves rather than a straight line.
+        axs[1].cla()
+        for j, c in enumerate("RGB"):
+            cv = f.curves[j]
+            v = np.exp(np.linspace(np.log(cv.lo) - 0.2, np.log(cv.hi) + 0.05, 200))
+            axs[1].plot(v, cv(v), color=CH[c], lw=0.9)
+            axs[1].plot(np.exp(cv.x), np.exp(cv.y), "o", color=CH[c], ms=4)
+        axs[1].set_xlabel("encoded value (code / 255)")
+        axs[1].set_ylabel("reference reflectance")
     title = f"{f.model}" + (f", γ = {f.gamma:.2f}" if f.a is not None else "")
     fig.suptitle(title, fontsize=9)
     fig.tight_layout()

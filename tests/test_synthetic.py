@@ -172,3 +172,26 @@ def test_summary_statistics_and_colour_difference():
         2.0425, abs=1e-4
     )
     assert np.allclose(colorimetry.linear_rgb_to_lab([1, 1, 1]), [100, 0, 0], atol=1e-3)
+
+
+def test_interpolation_follows_a_non_power_curve():
+    """An S-shaped tone curve on top of Rec. 709: no gamma family fits, interpolation does."""
+    refs = np.array([0.92, 0.70, 0.40, 0.17, 0.044])
+
+    def camera(x):
+        v = transfer.rec709_encode(0.6 * x + 0.02)
+        return 0.5 + 0.5 * np.tanh(2.2 * (v - 0.5)) / np.tanh(1.1)
+
+    V = np.repeat(camera(refs)[:, None], 3, axis=1)
+    fit = transfer.fit_interpolation(V, refs)
+    x = np.linspace(0.05, 0.9, 30)
+    err = np.abs(fit.decode(np.repeat(camera(x)[:, None], 3, axis=1))[:, 1] - x)
+    best = min(transfer.compare_models(V, refs, offset=True), key=lambda f: f.rmse)
+    assert err.max() < 0.005
+    assert best.rmse > 2 * err.max()
+    assert fit.rmse < 0.03  # leave-one-out, pessimistic at the end tiles
+
+
+def test_interpolation_rejects_unordered_tiles():
+    with pytest.raises(ValueError, match="do not increase"):
+        transfer.fit_interpolation([0.9, 0.5, 0.6], [0.9, 0.4, 0.2])

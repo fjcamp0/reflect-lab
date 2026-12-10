@@ -307,9 +307,10 @@ with tabs[2]:
                 "(and an offset for flare)."
             )
         else:
-            models = ["auto"] + list(transfer.FAMILIES) + list(transfer.STANDARDS)
+            models = ["auto", "interpolation"] + list(transfer.FAMILIES) + list(transfer.STANDARDS)
             labels = {
                 "auto": "Automatic: fit them all, keep the best (AICc)",
+                "interpolation": "Tile interpolation: through every tile, no equation",
                 "power": "Power law, γ fitted",
                 "srgb-type": "sRGB shape, γ fitted",
                 "rec709-type": "Rec. 709 shape, γ fitted",
@@ -365,6 +366,13 @@ with tabs[2]:
             + (f", γ = {cal.fit.gamma:.2f}" if cal.fit.a is not None else "")
         )
         st.dataframe(pd.DataFrame(rows).round(3), hide_index=True)
+        if cal.fit.curves is not None:
+            st.caption(
+                "Tile interpolation passes through every tile, so its error is estimated by "
+                "leaving each tile out and predicting it from the others (leave-one-out). "
+                "Reflectances darker than the black tile or brighter than the white one are "
+                "extrapolated and less certain."
+            )
         for w in cal.fit.warnings:
             st.warning(w)
         a, b = st.columns([2, 1])

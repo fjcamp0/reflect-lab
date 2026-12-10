@@ -149,9 +149,17 @@ class TransferFit:
     residuals: np.ndarray  # (n_patch, n_channel), reflectance units
     profile: tuple[np.ndarray, np.ndarray] | None = None  # (γ grid, SSE) for plotting
     warnings: list[str] = field(default_factory=list)
+    curves: list | None = None  # per-channel TileCurve, for model 'interpolation'
 
     def decode(self, v):
-        """Decode encoded values with this fit's curve (gains not applied)."""
+        """Decode encoded values with this fit's curve (gains not applied).
+
+        For 'interpolation' the curve maps codes straight to reference units, so the
+        gains are 1 and the offsets 0, and v must have one column per channel.
+        """
+        if self.curves is not None:
+            v = np.asarray(v, dtype=float)
+            return np.stack([c(v[..., j]) for j, c in enumerate(self.curves)], axis=-1)
         if self.a is None:
             return decode_standard(v, self.model)
         return decode_family(v, self.gamma, self.a)
@@ -289,3 +297,90 @@ def compare_models(encoded, reference, offset: bool = False) -> list[TransferFit
     fits = [fit_family(encoded, reference, f, offset) for f in FAMILIES]
     fits += [fit_standard(encoded, reference, s, offset) for s in STANDARDS]
     return sorted(fits, key=lambda f: f.rmse)
+
+
+# ─── Tile interpolation ───────────────────────────────────────────────────────
+
+
+class TileCurve:
+    """Monotone curve through the tiles of one channel: code → reference value.
+
+    PCHIP (shape-preserving cubic) interpolation in log–log space, where a power law is a
+    straight line: between two tiles the curve behaves like a local power law, whatever
+    the camera did globally (lifted blacks, rolled-off highlights). Beyond the darkest
+    and brightest tiles it continues as the power law of the end segment, which is the
+    least committal guess; values there carry more uncertainty and are flagged by the
+    caller.
+    """
+
+    def __init__(self, codes, refs):
+        from scipy.interpolate import PchipInterpolator
+
+        c = np.asarray(codes, dtype=float)
+        r = np.asarray(refs, dtype=float)
+        order = np.argsort(c)
+        c, r = c[order], r[order]
+        if np.any(np.diff(c) <= 0):
+            raise ValueError("two tiles give the same code: they cannot both be used")
+        if np.any(np.diff(r) <= 0):
+            raise ValueError(
+                "tile references do not increase with the code: check the tile order, "
+                "or a tile is saturated or in a reflection"
+            )
+        if np.any(c <= 0) or np.any(r <= 0):
+            raise ValueError("codes and references must be positive for log–log interpolation")
+        self.x, self.y = np.log(c), np.log(r)
+        self.lo, self.hi = c[0], c[-1]
+        self._f = PchipInterpolator(self.x, self.y, extrapolate=False)
+        self.s_lo = (self.y[1] - self.y[0]) / (self.x[1] - self.x[0])
+        self.s_hi = (self.y[-1] - self.y[-2]) / (self.x[-1] - self.x[-2])
+
+    def __call__(self, v):
+        """Reference value of encoded value(s) v."""
+        v = np.clip(np.asarray(v, dtype=float), 1e-6, None)
+        x = np.log(v)
+        out = self._f(x)
+        below, above = x < self.x[0], x > self.x[-1]
+        out = np.where(below, self.y[0] + self.s_lo * (x - self.x[0]), out)
+        out = np.where(above, self.y[-1] + self.s_hi * (x - self.x[-1]), out)
+        return np.exp(out)
+
+
+def fit_interpolation(encoded, reference) -> TransferFit:
+    """Curve through every tile of every channel, with its leave-one-out error.
+
+    The curve reproduces the tiles exactly, so its residuals say nothing. Its error is
+    estimated by leaving each tile out in turn, interpolating from the others, and
+    predicting the tile left out (end tiles are then extrapolated, so the estimate is
+    pessimistic at the ends, which is where real errors are largest too).
+    """
+    V, ref = _as_2d(encoded, reference)
+    n, nch = V.shape
+    curves = [TileCurve(V[:, j], ref[:, j]) for j in range(nch)]
+    loo = np.full((n, nch), np.nan)
+    if n >= 3:
+        for i in range(n):
+            keep = np.arange(n) != i
+            for j in range(nch):
+                try:
+                    loo[i, j] = TileCurve(V[keep, j], ref[keep, j])(V[i, j]) - ref[i, j]
+                except ValueError:
+                    pass
+    warn = []
+    if n < 4:
+        warn.append(f"{n} tiles: the curve between them is a guess; four or more are advised")
+    fit = TransferFit(
+        model="interpolation",
+        gamma=float("nan"),
+        a=None,
+        gains=np.ones(nch),
+        offsets=np.zeros(nch),
+        rmse=float(np.sqrt(np.nanmean(loo**2))) if np.isfinite(loo).any() else float("nan"),
+        n_points=n * nch,
+        n_params=n * nch,
+        gamma_ci95=None,
+        residuals=np.nan_to_num(loo),
+        warnings=warn,
+        curves=curves,
+    )
+    return fit

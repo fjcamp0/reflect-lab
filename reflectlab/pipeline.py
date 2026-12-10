@@ -54,7 +54,7 @@ class Config:
     reference_set: str = next(iter(checker.REFERENCE_SETS))
     custom_Y: list[float] | None = None  # overrides the set's Y when given
     per_channel_refs: bool = True
-    model: str = "auto"  # 'auto', a family ('srgb-type'...), or a standard ('rec709'...)
+    model: str = "auto"  # 'auto', 'interpolation', a family ('srgb-type'...), or a standard
     offset: bool = True
     gains_per_frame: bool = True
     calib_frames: int = 15
@@ -196,6 +196,8 @@ def calibrate(stats: pd.DataFrame, cfg: Config) -> Calibration:
         candidates = sorted(finite, key=lambda f: f.aicc) + [
             f for f in candidates if not np.isfinite(f.aicc)
         ]
+    elif cfg.model == "interpolation":
+        candidates = [transfer.fit_interpolation(V0, refs)]
     elif cfg.model in transfer.FAMILIES:
         candidates = [transfer.fit_family(V0, refs, cfg.model, cfg.offset)]
     else:
@@ -203,11 +205,14 @@ def calibrate(stats: pd.DataFrame, cfg: Config) -> Calibration:
     fit = candidates[0]
 
     n = len(stats)
+    # The interpolated curve already passes through the tiles (offset included); per
+    # frame it only needs a gain, which is what a change of lamp does to linear light.
+    frame_offset = cfg.offset and fit.curves is None
     if cfg.gains_per_frame:
         g, o = np.empty((n, 3)), np.empty((n, 3))
         for k in range(n):
             L = fit.decode(P[k])
-            g[k], o[k], _ = transfer._gains(L, refs, cfg.offset)
+            g[k], o[k], _ = transfer._gains(L, refs, frame_offset)
     else:
         g, o = np.tile(fit.gains, (n, 1)), np.tile(fit.offsets, (n, 1))
     return Calibration(fit, candidates, g, o, refs, list(cfg.patches), kind)
