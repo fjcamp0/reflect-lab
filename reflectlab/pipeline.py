@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from reflectlab import checker, colour, echem, merit, transfer, video
+from reflectlab import checker, colorimetry, colour, echem, merit, transfer, video
 
 RAW_SUFFIXES = {".zip", ".dng"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
@@ -304,6 +304,45 @@ def step_merit(
             st.insert(0, "electrode", el)
             rows.append(st)
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+
+
+def colour_change(steps: pd.DataFrame) -> pd.DataFrame:
+    """CIELAB of the bleached and coloured plateaus of every step, and ΔE*ab, ΔE00.
+
+    Each step's R, G, B start and end values (reflectance, white = 1) are taken as
+    linear sRGB under D65. For a colouring step the start is the bleached state and
+    the end the coloured one; for a bleaching step the other way round.
+    """
+    rows = []
+    rgb = steps[steps.channel.isin(list("RGB"))]
+    for (el, n), g in rgb.groupby(["electrode", "step"]):
+        if set(g.channel) != set("RGB"):
+            continue
+        g = g.set_index("channel").loc[list("RGB")]
+        start = g.signal_start.to_numpy(float)
+        end = g.signal_end.to_numpy(float)
+        colouring = g.process.iloc[1] == "colouring"  # decided on G, the luminance channel
+        bleached, coloured = (start, end) if colouring else (end, start)
+        lab_b = colorimetry.linear_rgb_to_lab(np.clip(bleached, 0, None))
+        lab_c = colorimetry.linear_rgb_to_lab(np.clip(coloured, 0, None))
+        rows.append(
+            {
+                "electrode": el,
+                "step": int(n),
+                "process": g.process.iloc[1],
+                **{f"{k}_bleached": v for k, v in zip("Lab", lab_b, strict=True)},
+                **{f"{k}_coloured": v for k, v in zip("Lab", lab_c, strict=True)},
+                "dE76": colorimetry.delta_e76(lab_b, lab_c),
+                "dE00": colorimetry.delta_e2000(lab_b, lab_c),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def summarise(steps: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(colour-change table, summary of every figure of merit with its uncertainty)."""
+    col = colour_change(steps) if not steps.empty else pd.DataFrame()
+    return col, merit.summary_table(steps, col)
 
 
 def cv_table(refl: pd.DataFrame, cfg: Config, e: echem.EChem, offset: float) -> pd.DataFrame:

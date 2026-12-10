@@ -522,6 +522,7 @@ with tabs[4]:
         st.pyplot(plots.traces(refl, cfg.electrodes, e, ss.offset))
 
         figures, tables = {}, {"reflectance": refl, "frame_stats": ss.stats}
+        steps = summ = colour_tab = None
         if e is not None and e.technique == "CV" and e.t is not None:
             cvt = pipeline.cv_table(refl, cfg, e, ss.offset)
             tables["cv"] = cvt
@@ -531,26 +532,13 @@ with tabs[4]:
         else:
             steps = pipeline.step_merit(refl, cfg, e, ss.offset, steps_opt)
             if not steps.empty:
-                tables["steps"] = steps
-                summ = steps.groupby(["electrode", "channel", "process"])[
-                    [
-                        c
-                        for c in ("CR", "dOD", "t90_s", "t95_s", "tau_s", "Q_C", "eta_cm2_C")
-                        if c in steps
-                    ]
-                ].agg(["mean", "std"])
-                summ.columns = [f"{a} {b}" for a, b in summ.columns]
-                summ = summ.reset_index()
-                tables["summary"] = summ
-                st.markdown("**Figures of merit** (mean and SD over the steps)")
-                st.dataframe(summ.round(3), hide_index=True)
+                colour_tab, summ = pipeline.summarise(steps)
+                tables.update(steps=steps, summary=summ, colour_change=colour_tab)
                 with st.expander("Every step"):
                     st.dataframe(steps.round(4), hide_index=True)
-                if "eta_cm2_C" in steps:
-                    st.caption(
-                        "η from reflectance: the light crosses the film twice, so it is "
-                        "not directly comparable with η measured in transmission."
-                    )
+                if not colour_tab.empty:
+                    with st.expander("Colour of each step (CIELAB, ΔE*ab, ΔE00)"):
+                        st.dataframe(colour_tab.round(2), hide_index=True)
 
         figures["traces"] = plots.fig_png(plots.traces(refl, cfg.electrodes, e, ss.offset))
         figures["calibration"] = plots.fig_png(plots.calibration(cal))
@@ -563,6 +551,36 @@ with tabs[4]:
             on_click="ignore",
             type="primary",
         )
+
+        # The summary closes the tab: it is what a reader of the results looks for.
+        if summ is not None and not summ.empty:
+            st.divider()
+            st.subheader("Summary of the figures of merit")
+            st.markdown(
+                "Mean ± SD over the repeated steps, and the 95 % confidence interval of the mean."
+            )
+            nice = merit.format_summary(summ)
+            show = st.multiselect(
+                "Channels shown",
+                ["R", "G", "B", "Y", "Lab"],
+                ["Y", "Lab"],
+                help="Y is the luminance-like combination of the three channels; Lab "
+                "rows hold the CIELAB coordinates and the colour differences.",
+            )
+            st.dataframe(nice[nice.channel.isin(show)], hide_index=True)
+            st.caption(
+                "The error is the step-to-step scatter (repeatability). It does not "
+                "include the checker calibration error, which shifts every step alike. "
+                "Confidence intervals need at least three steps. CIELAB treats the three "
+                "reflectances as linear sRGB under D65: good for colour changes of one "
+                "electrode, not absolute colorimetry."
+                + (
+                    " η from reflectance: the light crosses the film twice, so it is not "
+                    "directly comparable with η measured in transmission."
+                    if steps is not None and "eta_cm2_C" in steps
+                    else ""
+                )
+            )
 
 # ─── About ────────────────────────────────────────────────────────────────────
 

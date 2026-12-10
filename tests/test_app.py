@@ -33,7 +33,6 @@ def test_app_runs_analysis(synthetic_video):  # noqa: F811
     run.click().run()
     assert not at.exception, at.exception
     assert at.session_state["refl"] is not None
-    texts = " ".join(m.value for m in at.markdown)
-    assert "Figures of merit" in texts
+    assert any(h.value == "Summary of the figures of merit" for h in at.subheader)
     if not any(d.label.startswith("Download results") for d in at.get("download_button")):
         pytest.fail("no results download offered")

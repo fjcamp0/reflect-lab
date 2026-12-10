@@ -207,6 +207,7 @@ def _pair_steps(df: pd.DataFrame, area_cm2: float | None) -> pd.DataFrame:
         return df
     df["CR"] = np.nan
     df["dOD"] = np.nan
+    df["CR_wcag"] = np.nan
     for k in df.index:
         if df.at[k, "process"] != "colouring":
             continue
@@ -214,6 +215,8 @@ def _pair_steps(df: pd.DataFrame, area_cm2: float | None) -> pd.DataFrame:
         if rb > 0 and rc > 0:
             df.at[k, "CR"] = rb / rc
             df.at[k, "dOD"] = np.log10(rb / rc)
+            # Eq. 3 (WCAG), meaningful for Y on a 0-1 scale: the 0.05 stands for flare.
+            df.at[k, "CR_wcag"] = (rb + 0.05) / (rc + 0.05)
             if area_cm2 and "Q95_C" in df and np.isfinite(df.at[k, "Q95_C"]):
                 # 95 % of the optical change over the charge passed to reach it.
                 df.at[k, "eta_cm2_C"] = 0.95 * df.at[k, "dOD"] / abs(df.at[k, "Q95_C"] / area_cm2)
@@ -243,3 +246,140 @@ def optical_derivative(t, signal, smooth_pts: int = 5):
         kern = np.ones(smooth_pts) / smooth_pts
         od = np.convolve(od, kern, mode="same")
     return np.gradient(od, t)
+
+
+# ─── Summary with uncertainties ───────────────────────────────────────────────
+
+# Quantity → (column in the step table, unit, processes it applies to).
+SUMMARY_QUANTITIES = {
+    "CR": ("CR", "", ("colouring",)),
+    "CR (WCAG, eq. 3)": ("CR_wcag", "", ("colouring",)),
+    "ΔOD": ("dOD", "", ("colouring",)),
+    "t90": ("t90_s", "s", ("colouring", "bleaching")),
+    "t95": ("t95_s", "s", ("colouring", "bleaching")),
+    "τ (first order)": ("tau_s", "s", ("colouring", "bleaching")),
+    "Q": ("Q_C", "C", ("colouring", "bleaching")),
+    "η": ("eta_cm2_C", "cm² C⁻¹", ("colouring",)),
+}
+
+
+def describe(values) -> dict:
+    """n, mean, SD, SEM and the 95 % confidence interval of the mean (Student's t).
+
+    With the 2–6 repeated steps of a typical experiment the t quantile matters:
+    t(0.975, 1) = 12.7, t(0.975, 3) = 3.18, so the interval is much wider than ±2 SEM.
+    """
+    from scipy import stats as _st
+
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    n = v.size
+    out = {
+        "n": n,
+        "mean": np.nan,
+        "sd": np.nan,
+        "sem": np.nan,
+        "ci95_low": np.nan,
+        "ci95_high": np.nan,
+    }
+    if n == 0:
+        return out
+    out["mean"] = float(v.mean())
+    if n > 1:
+        sd = float(v.std(ddof=1))
+        sem = sd / np.sqrt(n)
+        h = float(_st.t.ppf(0.975, n - 1)) * sem
+        out.update(sd=sd, sem=sem, ci95_low=out["mean"] - h, ci95_high=out["mean"] + h)
+    return out
+
+
+def summary_table(steps: pd.DataFrame, colour: pd.DataFrame | None = None) -> pd.DataFrame:
+    """One row per figure of merit, channel and process, with its uncertainty.
+
+    The uncertainty is the step-to-step scatter (repeatability of the experiment);
+    it does not include calibration error, which is common to every step and shifts
+    them all together.
+    """
+    rows = []
+    group_keys = ["electrode"] if "electrode" in steps else []
+    for keys, g in steps.groupby(group_keys) if group_keys else [((), steps)]:
+        el = keys[0] if isinstance(keys, tuple) and keys else keys
+        for qname, (col, unit, procs) in SUMMARY_QUANTITIES.items():
+            if col not in g:
+                continue
+            for ch in g["channel"].unique() if "channel" in g else [""]:
+                for pr in procs:
+                    sub = (
+                        g[(g["channel"] == ch) & (g["process"] == pr)]
+                        if "channel" in g
+                        else g[g["process"] == pr]
+                    )
+                    d = describe(sub[col])
+                    if d["n"]:
+                        rows.append(
+                            {
+                                "electrode": el,
+                                "quantity": qname,
+                                "channel": ch,
+                                "process": pr,
+                                "unit": unit,
+                                **d,
+                            }
+                        )
+        if colour is not None and not colour.empty:
+            c = colour[colour["electrode"] == el] if "electrode" in colour else colour
+            for qname, col in (("ΔE*ab", "dE76"), ("ΔE00", "dE00")):
+                d = describe(c[col])
+                if d["n"]:
+                    rows.append(
+                        {
+                            "electrode": el,
+                            "quantity": qname,
+                            "channel": "Lab",
+                            "process": "bleached ↔ coloured",
+                            "unit": "",
+                            **d,
+                        }
+                    )
+            for state in ("bleached", "coloured"):
+                for comp in ("L", "a", "b"):
+                    d = describe(c[f"{comp}_{state}"])
+                    if d["n"]:
+                        rows.append(
+                            {
+                                "electrode": el,
+                                "quantity": f"{comp}*",
+                                "channel": "Lab",
+                                "process": state,
+                                "unit": "",
+                                **d,
+                            }
+                        )
+    return pd.DataFrame(rows)
+
+
+def format_summary(summary: pd.DataFrame) -> pd.DataFrame:
+    """The summary as text: 'mean ± SD' with a sensible number of digits, n, and the CI."""
+
+    def fmt(m, s):
+        if not np.isfinite(m):
+            return ""
+        if not np.isfinite(s) or s == 0:
+            return f"{m:.3g}"
+        # Two significant digits of the SD set the decimals of both numbers.
+        dec = max(0, 1 - int(np.floor(np.log10(abs(s)))))
+        return f"{m:.{dec}f} ± {s:.{dec}f}"
+
+    out = summary[["electrode", "quantity", "channel", "process", "unit", "n"]].copy()
+    out["mean ± SD"] = [fmt(m, s) for m, s in zip(summary["mean"], summary["sd"], strict=True)]
+    # A confidence interval from two steps uses t(0.975, 1) = 12.7 and says almost
+    # nothing; it is shown from three steps on.
+    out["95 % CI"] = [
+        "—"
+        if n < 3 or not np.isfinite(lo)
+        else f"{fmt(lo, s).split(' ±')[0]} – {fmt(hi, s).split(' ±')[0]}"
+        for n, lo, hi, s in zip(
+            summary["n"], summary["ci95_low"], summary["ci95_high"], summary["sd"], strict=True
+        )
+    ]
+    return out

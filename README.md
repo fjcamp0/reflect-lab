@@ -61,6 +61,7 @@ with caution. In RAW, the app only fits a gain and an offset per channel.
 
 ```python
 from reflectlab import pipeline
+
 cfg = pipeline.Config.from_yaml(open("reflectlab_config.yaml").read())
 stats = pipeline.extract_stats(cfg)
 cal = pipeline.calibrate(stats, cfg)

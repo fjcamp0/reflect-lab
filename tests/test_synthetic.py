@@ -158,3 +158,17 @@ def test_spelec_side_by_side_and_stacked(tmp_path):
     e = echem.from_spelec(b)
     assert e.t.size == 60 and e.I[3] == pytest.approx(1227.5e-6)
     assert list(e.optical)[0].startswith("Spectra vs Time")
+
+
+def test_summary_statistics_and_colour_difference():
+    from reflectlab import colorimetry
+
+    d = merit.describe([1.0, 2.0, 3.0])
+    assert d["n"] == 3 and d["mean"] == pytest.approx(2.0) and d["sd"] == pytest.approx(1.0)
+    # t(0.975, 2) = 4.303
+    assert d["ci95_high"] - d["mean"] == pytest.approx(4.303 * 1 / np.sqrt(3), rel=1e-3)
+    # Sharma, Wu & Dalal (2005), Table 1, pair 1.
+    assert colorimetry.delta_e2000((50, 2.6772, -79.7751), (50, 0, -82.7485)) == pytest.approx(
+        2.0425, abs=1e-4
+    )
+    assert np.allclose(colorimetry.linear_rgb_to_lab([1, 1, 1]), [100, 0, 0], atol=1e-3)
