@@ -98,3 +98,27 @@ def band_mean(reflectance_wl, reflectance, lo_nm: float, hi_nm: float) -> float:
     wl, r = np.asarray(reflectance_wl, float), np.asarray(reflectance, float)
     m = (wl >= lo_nm) & (wl <= hi_nm)
     return float(np.mean(r[m]))
+
+
+def read_jasco_xlsx(path: Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    """(wavelength nm, value, header) from a JASCO spectrum exported to Excel.
+
+    JASCO writes JCAMP-like header rows (TITLE, YUNITS, DATE...) above two numeric
+    columns. Reflectance comes in per cent and is returned as a fraction; other units
+    (Kubelka-Munk, absorbance) are returned as written, with header['YUNITS'] saying so.
+    """
+    import openpyxl
+
+    ws = openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets[0]
+    header, data = {}, []
+    for r in ws.iter_rows(values_only=True):
+        if isinstance(r[0], (int, float)) and len(r) > 1 and isinstance(r[1], (int, float)):
+            data.append((float(r[0]), float(r[1])))
+        elif isinstance(r[0], str) and len(r) > 1:
+            header[r[0].strip()] = r[1]
+    d = np.array(data)
+    order = np.argsort(d[:, 0])
+    wl, y = d[order, 0], d[order, 1]
+    if str(header.get("YUNITS", "")).upper() == "REFLECTANCE":
+        y = y / 100.0
+    return wl, y, header
