@@ -1,0 +1,46 @@
+[project]
+name = "reflect-lab"
+version = "0.1.0"
+description = "Reflectance spectroelectrochemistry from camera images and video, with a LEGO luminance checker and coupled electrochemical data."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.24",
+  "pandas>=2.0",
+  "scipy>=1.11",
+  "matplotlib>=3.7",
+  "openpyxl>=3.1",
+  "Pillow>=10.0",
+  "PyYAML>=6.0",
+  "rawpy>=0.18",
+  "tifffile>=2023.1",
+  "imagecodecs>=2023.1",
+  # Video frames are decoded one at a time; nothing else in the stack reads MP4/MOV.
+  "opencv-python-headless>=4.8",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+reflectlab = "reflectlab.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["reflectlab*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "NPY"]
+# Physics names (E, I, R, Y, Q) are kept as written in the equations.
+ignore = ["E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

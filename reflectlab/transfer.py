@@ -1,0 +1,291 @@
+"""
+transfer.py — camera transfer functions: decode encoded pixel values to linear light,
+and fit the one a camera applied from a grey checker of known reflectance.
+
+Vocabulary. A camera or an app writes *encoded* values V in [0, 1] (8-bit codes / 255).
+Decoding gives *linear* values L, proportional to the light that reached the sensor.
+Standards define the pair exactly:
+
+    sRGB (IEC 61966-2-1)    L = V / 12.92                 V ≤ 0.04045
+                            L = ((V + 0.055) / 1.055)^2.4  otherwise
+    Rec. 709 (ITU-R BT.709) L = V / 4.5                    V < 0.081
+                            L = ((V + 0.099) / 1.099)^(1/0.45)
+    BT.1886 display         L = V^2.4
+    pure power              L = V^γ
+
+A phone app that "applies gamma" may follow none of them exactly, so the exponent is
+fitted. The fitted family keeps the shape of a standard (its offset `a`) and frees γ:
+
+    L = ((V + a) / (1 + a))^γ      for V ≥ V_b,   V_b = a / (γ − 1)
+    L = V / φ                      below,         φ = V_b / L(V_b)
+
+The breakpoint V_b is where the straight line through the origin touches the power
+segment, so the curve and its slope are continuous and it is monotonic for every γ > 1.
+(Keeping the sRGB breakpoint 0.04045 while changing γ, as the 2025 Tecnalia code did,
+breaks that: at γ = 4, code 10 decodes brighter than code 11.) With a = 0.055 and
+γ = 2.4 this gives V_b = 0.0393, against sRGB's 0.04045; with a = 0.099 and γ = 1/0.45,
+V_b = 0.081, Rec. 709 exactly.
+
+The fit. Grey patches of known reflectance ρ_i (or luminance factor Y_i) are measured
+in each channel j. The model is
+
+    decode(V_ij; γ) = g_j · ρ_i  (+ o_j)
+
+with one gain per channel, g_j, for exposure, illumination and white balance, and an
+optional offset o_j for flare. For a given γ the gains are linear least squares, so γ
+is found by minimising the profiled sum of squares. Pooling the three channels of four
+greys gives 12 points for 4 parameters: the original method fitted one luminance per
+patch, 4 points, and chose γ by Pearson r, which does not measure agreement with the
+references at all (any γ that keeps the points on *a* line scores well).
+
+Inputs:  arrays of encoded values in [0, 1].
+Outputs: linear arrays; TransferFit records.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy import optimize, stats
+
+# Offsets `a` of the two standard shapes, used by the fitted families.
+A_SRGB = 0.055
+A_REC709 = 0.099
+
+FAMILIES = {"power": 0.0, "srgb-type": A_SRGB, "rec709-type": A_REC709}
+STANDARDS = ("linear", "srgb", "rec709", "bt1886")
+
+
+# ─── Exact standards ──────────────────────────────────────────────────────────
+
+
+def srgb_decode(v):
+    """IEC 61966-2-1 sRGB: encoded [0, 1] → linear [0, 1]."""
+    v = np.asarray(v, dtype=float)
+    return np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+
+
+def srgb_encode(lin):
+    """Inverse of srgb_decode."""
+    lin = np.clip(np.asarray(lin, dtype=float), 0, None)
+    return np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * lin ** (1 / 2.4) - 0.055)
+
+
+def rec709_decode(v):
+    """Inverse of the ITU-R BT.709 OETF: encoded [0, 1] → scene-linear [0, 1]."""
+    v = np.asarray(v, dtype=float)
+    return np.where(v < 0.081, v / 4.5, ((v + 0.099) / 1.099) ** (1 / 0.45))
+
+
+def rec709_encode(lin):
+    """ITU-R BT.709 OETF."""
+    lin = np.clip(np.asarray(lin, dtype=float), 0, None)
+    return np.where(lin < 0.018, 4.5 * lin, 1.099 * lin**0.45 - 0.099)
+
+
+def decode_standard(v, name: str):
+    """Decode with a named standard: 'linear', 'srgb', 'rec709' or 'bt1886'."""
+    if name == "linear":
+        return np.asarray(v, dtype=float)
+    if name == "srgb":
+        return srgb_decode(v)
+    if name == "rec709":
+        return rec709_decode(v)
+    if name == "bt1886":
+        return np.clip(np.asarray(v, dtype=float), 0, None) ** 2.4
+    raise ValueError(f"unknown standard '{name}'; use one of {STANDARDS}")
+
+
+# ─── The fitted family ────────────────────────────────────────────────────────
+
+
+def _breakpoint(gamma: float, a: float) -> tuple[float, float]:
+    """(V_b, φ) of the C¹ piecewise curve; V_b = 0 for a pure power law."""
+    if a == 0:
+        return 0.0, 1.0
+    if gamma <= 1:
+        raise ValueError(f"γ must exceed 1 for a curve with a linear toe (got {gamma})")
+    vb = a / (gamma - 1)
+    lb = ((vb + a) / (1 + a)) ** gamma
+    return vb, vb / lb
+
+
+def decode_family(v, gamma: float, a: float):
+    """Decode with exponent γ and offset a (see module docstring). Monotonic for γ > 1."""
+    v = np.clip(np.asarray(v, dtype=float), 0, None)
+    if a == 0:
+        return v**gamma
+    vb, phi = _breakpoint(gamma, a)
+    return np.where(v < vb, v / phi, ((v + a) / (1 + a)) ** gamma)
+
+
+def encode_family(lin, gamma: float, a: float):
+    """Inverse of decode_family."""
+    lin = np.clip(np.asarray(lin, dtype=float), 0, None)
+    if a == 0:
+        return lin ** (1 / gamma)
+    vb, phi = _breakpoint(gamma, a)
+    lb = vb / phi
+    return np.where(lin < lb, lin * phi, (1 + a) * lin ** (1 / gamma) - a)
+
+
+# ─── Fitting ──────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class TransferFit:
+    """Result of fitting a transfer function to a grey checker."""
+
+    model: str  # "power", "srgb-type", "rec709-type", or a fixed standard
+    gamma: float  # exponent (NaN for 'linear'; 2.4 for srgb/bt1886; 1/0.45 for rec709)
+    a: float | None  # family offset; None for an exact standard
+    gains: np.ndarray  # one per channel
+    offsets: np.ndarray  # one per channel (zeros unless fitted)
+    rmse: float  # RMS residual, in reflectance units (same units as the references)
+    n_points: int
+    n_params: int
+    gamma_ci95: tuple[float, float] | None  # profile-likelihood interval; None if not fitted
+    residuals: np.ndarray  # (n_patch, n_channel), reflectance units
+    profile: tuple[np.ndarray, np.ndarray] | None = None  # (γ grid, SSE) for plotting
+    warnings: list[str] = field(default_factory=list)
+
+    def decode(self, v):
+        """Decode encoded values with this fit's curve (gains not applied)."""
+        if self.a is None:
+            return decode_standard(v, self.model)
+        return decode_family(v, self.gamma, self.a)
+
+    @property
+    def aicc(self) -> float:
+        """Small-sample Akaike criterion, to compare models fitted to the same points."""
+        n, k = self.n_points, self.n_params
+        sse = float(np.sum(self.residuals**2))
+        if n - k - 1 <= 0 or sse <= 0:
+            return float("nan")
+        return n * np.log(sse / n) + 2 * k + 2 * k * (k + 1) / (n - k - 1)
+
+
+def _as_2d(encoded, reference):
+    """Encoded (n_patch, n_ch) and references broadcast to the same shape."""
+    V = np.asarray(encoded, dtype=float)
+    if V.ndim == 1:
+        V = V[:, None]
+    ref = np.asarray(reference, dtype=float)
+    if ref.ndim == 1:
+        ref = np.repeat(ref[:, None], V.shape[1], axis=1)
+    if ref.shape != V.shape:
+        raise ValueError(f"references {ref.shape} do not match measurements {V.shape}")
+    if np.any((V < 0) | (V > 1)):
+        raise ValueError("encoded values must be normalised to [0, 1]")
+    return V, ref
+
+
+def _gains(L: np.ndarray, ref: np.ndarray, offset: bool):
+    """Per-channel least-squares gain (and offset) of L ≈ g·ref (+ o); returns g, o, SSE."""
+    n_ch = L.shape[1]
+    g, o = np.empty(n_ch), np.zeros(n_ch)
+    sse = 0.0
+    for j in range(n_ch):
+        x, y = ref[:, j], L[:, j]
+        if offset:
+            A = np.column_stack([x, np.ones_like(x)])
+            (g[j], o[j]), *_ = np.linalg.lstsq(A, y, rcond=None)
+        else:
+            g[j] = float(x @ y / (x @ x))
+        # Residual expressed in reference units, so the SSE is comparable across models.
+        r = (y - o[j]) / g[j] - x
+        sse += float(r @ r)
+    return g, o, sse
+
+
+def _finish(model, gamma, a, V, ref, L, offset, n_fit, profile=None, ci=None) -> TransferFit:
+    """Assemble a TransferFit once the curve is fixed."""
+    g, o, _ = _gains(L, ref, offset)
+    res = (L - o) / g - ref
+    n = V.size
+    k = n_fit + V.shape[1] * (2 if offset else 1)
+    warn = []
+    if n - k <= 0:
+        warn.append(f"{n} points for {k} parameters: the fit has no degrees of freedom left")
+    elif n - k < 3:
+        warn.append(f"only {n - k} degree(s) of freedom: treat the γ interval with caution")
+    if np.any(g <= 0):
+        warn.append("a channel gain is not positive: check the patch order")
+    return TransferFit(
+        model=model,
+        gamma=gamma,
+        a=a,
+        gains=g,
+        offsets=o,
+        rmse=float(np.sqrt(np.mean(res**2))),
+        n_points=n,
+        n_params=k,
+        gamma_ci95=ci,
+        residuals=res,
+        profile=profile,
+        warnings=warn,
+    )
+
+
+def fit_standard(encoded, reference, name: str, offset: bool = False) -> TransferFit:
+    """Fit only the gains, with the curve fixed to a named standard."""
+    V, ref = _as_2d(encoded, reference)
+    L = decode_standard(V, name)
+    gamma = {"linear": 1.0, "srgb": 2.4, "rec709": 1 / 0.45, "bt1886": 2.4}[name]
+    return _finish(name, gamma, None, V, ref, L, offset, n_fit=0)
+
+
+def fit_family(
+    encoded,
+    reference,
+    family: str = "srgb-type",
+    offset: bool = False,
+    gamma_range: tuple[float, float] = (1.05, 4.0),
+) -> TransferFit:
+    """Fit γ (and the gains) of one family to grey patches.
+
+    encoded: (n_patch,) or (n_patch, n_channel) values in [0, 1].
+    reference: (n_patch,) reflectance or luminance factor of each patch, or one per
+        patch and channel.
+    """
+    if family not in FAMILIES:
+        raise ValueError(f"unknown family '{family}'; use one of {list(FAMILIES)}")
+    a = FAMILIES[family]
+    V, ref = _as_2d(encoded, reference)
+
+    def sse(gamma):
+        return _gains(decode_family(V, gamma, a), ref, offset)[2]
+
+    lo, hi = gamma_range
+    grid = np.linspace(lo, hi, 300)
+    prof = np.array([sse(gm) for gm in grid])
+    k0 = int(np.argmin(prof))
+    # Refine inside the bracket around the grid minimum.
+    b_lo, b_hi = grid[max(k0 - 1, 0)], grid[min(k0 + 1, grid.size - 1)]
+    res = optimize.minimize_scalar(sse, bounds=(b_lo, b_hi), method="bounded")
+    gamma = float(res.x)
+    sse_min = float(res.fun)
+
+    n = V.size
+    k = 1 + V.shape[1] * (2 if offset else 1)
+    ci = None
+    if n - k > 0 and sse_min > 0:
+        # Profile-likelihood interval for one parameter: SSE ≤ SSE_min (1 + F/(n−k)).
+        limit = sse_min * (1 + stats.f.ppf(0.95, 1, n - k) / (n - k))
+        inside = grid[prof <= limit]
+        if inside.size:
+            ci = (float(inside.min()), float(inside.max()))
+    fit = _finish(family, gamma, a, V, ref, decode_family(V, gamma, a), offset, 1, (grid, prof), ci)
+    if ci and (ci[0] <= lo + 1e-9 or ci[1] >= hi - 1e-9):
+        fit.warnings.append("the γ interval reaches the search range: γ is poorly determined")
+    if abs(gamma - lo) < 1e-3 or abs(gamma - hi) < 1e-3:
+        fit.warnings.append(f"γ = {gamma:.3f} sits at the edge of the search range {gamma_range}")
+    return fit
+
+
+def compare_models(encoded, reference, offset: bool = False) -> list[TransferFit]:
+    """Fit every family and every fixed standard; sorted by RMS residual."""
+    fits = [fit_family(encoded, reference, f, offset) for f in FAMILIES]
+    fits += [fit_standard(encoded, reference, s, offset) for s in STANDARDS]
+    return sorted(fits, key=lambda f: f.rmse)

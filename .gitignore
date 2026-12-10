@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Data and results never live here: they go to the project folder that owns them.
+*.mp4
+*.mov
+*.dng
+*.zip
+output/
+runs/
