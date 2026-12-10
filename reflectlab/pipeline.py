@@ -54,7 +54,9 @@ class Config:
     reference_set: str = next(iter(checker.REFERENCE_SETS))
     custom_Y: list[float] | None = None  # overrides the set's Y when given
     per_channel_refs: bool = True
-    model: str = "auto"  # 'auto', 'interpolation', a family ('srgb-type'...), or a standard
+    # Tile interpolation by default: on encoded video it gave the most accurate contrast
+    # ratio of the checker methods (validated against RAW, reflect-lab_runs/07).
+    model: str = "interpolation"  # 'auto', 'interpolation', a family, or a standard
     offset: bool = True
     gains_per_frame: bool = True
     calib_frames: int = 15
@@ -216,6 +218,63 @@ def calibrate(stats: pd.DataFrame, cfg: Config) -> Calibration:
     else:
         g, o = np.tile(fit.gains, (n, 1)), np.tile(fit.offsets, (n, 1))
     return Calibration(fit, candidates, g, o, refs, list(cfg.patches), kind)
+
+
+CHECK_PREFIX = "check:"
+# Deviation of a check tile above which the scene is flagged as position-dependent.
+CHECK_LIMIT_PCT = 3.0
+
+
+def check_regions(cfg: Config) -> dict[str, str]:
+    """Check-tile regions → the checker tile each one repeats ('check:white' → 'white')."""
+    return {n: n[len(CHECK_PREFIX) :] for n in cfg.rois if n.startswith(CHECK_PREFIX)}
+
+
+def electrode_regions(cfg: Config, tile_names: list[str]) -> list[str]:
+    """Regions that are neither checker tiles nor check tiles."""
+    return [n for n in cfg.rois if n not in tile_names and not n.startswith(CHECK_PREFIX)]
+
+
+def check_tiles(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFrame:
+    """Decode every check tile with the fitted curve and compare it with its reference.
+
+    A check tile is a second copy of one of the checker tiles placed elsewhere in the
+    frame, ideally next to the electrode. Decoded with the curve fitted on the checker,
+    it should return its own reference. If it does not, the camera's response depends on
+    position: local tone mapping (the app brightens regions with dark surroundings), or
+    uneven illumination. Either way the electrode's absolute reflectance is uncertain by
+    about that much. Ratios (CR) and response times are much less affected.
+    """
+    rows = []
+    ch = reference_checker(cfg)
+    ref_all = ch.reference(cfg.per_channel_refs)
+    for region, tile in check_regions(cfg).items():
+        if tile not in ch.names:
+            continue
+        i = ch.names.index(tile)
+        ref = ref_all[i] if ref_all.ndim == 2 else np.repeat(ref_all[i], 3)
+        V = stats[[f"{region}_{c}" for c in "RGB"]].to_numpy()
+        R = (cal.fit.decode(V) - cal.offsets) / cal.gains
+        Vt = stats[[f"{tile}_{c}" for c in "RGB"]].to_numpy() if tile in cfg.rois else None
+        for j, c in enumerate("RGB"):
+            meas = float(np.mean(R[:, j]))
+            row = {
+                "check region": region,
+                "tile": tile,
+                "channel": c,
+                "reference": float(ref[j]),
+                "decoded": meas,
+                "deviation_pct": 100 * (meas / ref[j] - 1),
+            }
+            if Vt is not None:
+                # Same tile, two places: how different the recorded values are.
+                row["value_here"] = float(np.mean(V[:, j]))
+                row["value_at_checker"] = float(np.mean(Vt[:, j]))
+            rows.append(row)
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out["flag"] = np.abs(out["deviation_pct"]) > CHECK_LIMIT_PCT
+    return out
 
 
 def reflectance(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFrame:
@@ -398,7 +457,11 @@ def file_fingerprint(path: Path, chunk: int = 8 << 20) -> dict:
 
 
 def manifest(
-    cfg: Config, cal: Calibration | None, e: echem.EChem | None, offset: float | None
+    cfg: Config,
+    cal: Calibration | None,
+    e: echem.EChem | None,
+    offset: float | None,
+    checks: pd.DataFrame | None = None,
 ) -> dict:
     """What was run, on what, with what result: enough to repeat it."""
     from reflectlab import __version__
@@ -408,7 +471,18 @@ def manifest(
         "created_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "source": file_fingerprint(Path(cfg.source)),
         "references": reference_checker(cfg).source,
+        "source_kind": source_kind(cfg.source),
     }
+    if checks is not None and not checks.empty:
+        m["check_tiles"] = [
+            {
+                "region": r["check region"],
+                "tile": r["tile"],
+                "channel": r["channel"],
+                "deviation_pct": round(float(r["deviation_pct"]), 2),
+            }
+            for r in checks.to_dict("records")
+        ]
     if cal is not None:
         f = cal.fit
         m["transfer"] = {

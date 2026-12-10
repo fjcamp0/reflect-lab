@@ -14,6 +14,12 @@ PATCHES = {  # name → (x, y, w, h)
     "black": (160, 10, 40, 40),
 }
 WE = (100, 120, 80, 80)
+# Check tiles: an honest copy of the medium grey, and a dark grey drawn 25 % brighter in
+# linear light, as an app's local tone mapping would render it next to a dark electrode.
+CHECKS = {
+    "check:medium_stone_grey": ((230, 10, 40, 40), 1, 1.00),
+    "check:dark_stone_grey": ((230, 120, 40, 40), 2, 1.25),
+}
 R_BLEACHED, R_COLOURED = 0.50, 0.20  # electrode reflectance, all channels
 TAU = 0.8  # s
 
@@ -45,6 +51,8 @@ def synthetic_video(tmp_path_factory):
         img = np.full((H, W, 3), 0.3)
         for i, (x, y, w, h) in enumerate(PATCHES.values()):
             img[y : y + h, x : x + w] = refs[i]
+        for (x, y, w, h), i, boost in CHECKS.values():
+            img[y : y + h, x : x + w] = refs[i] * boost
         x, y, w, h = WE
         img[y : y + h, x : x + w] = electrode_reflectance(np.array(t))
         lin = np.clip(img * gains * drift, 0, 1)
@@ -84,3 +92,29 @@ def test_config_round_trip():
     cfg = pipeline.Config(source="x.mp4", rois={"WE": [1, 2, 3, 4]}, patches=["white"])
     back = pipeline.Config.from_yaml(cfg.to_yaml())
     assert back == cfg
+
+
+def test_check_tiles_flag_position_dependent_response(synthetic_video):
+    for model in ("interpolation", "auto"):
+        cfg = pipeline.Config(
+            source=str(synthetic_video),
+            fps=FPS,
+            rois={
+                **{k: list(v) for k, v in PATCHES.items()},
+                **{k: list(v[0]) for k, v in CHECKS.items()},
+                "WE": list(WE),
+            },
+            patches=list(PATCHES),
+            electrodes=["WE"],
+            model=model,
+        )
+        assert pipeline.electrode_regions(cfg, list(PATCHES)) == ["WE"]
+        stats = pipeline.extract_stats(cfg, max_frames=20)
+        cal = pipeline.calibrate(stats, cfg)
+        ch = pipeline.check_tiles(stats, cal, cfg)
+        honest = ch[ch["check region"] == "check:medium_stone_grey"]
+        boosted = ch[ch["check region"] == "check:dark_stone_grey"]
+        assert (honest.deviation_pct.abs() < 1.5).all(), (model, honest)
+        assert not honest.flag.any()
+        assert np.allclose(boosted.deviation_pct, 25, atol=3), (model, boosted)
+        assert boosted.flag.all()

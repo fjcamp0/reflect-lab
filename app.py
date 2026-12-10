@@ -54,6 +54,7 @@ ROI_COLOURS = {  # outline colour per region kind
     "black": (13, 82, 160),
 }
 ELECTRODE_COLOUR = (250, 140, 30)
+CHECK_COLOUR = (0, 156, 222)
 
 
 def stats_key() -> tuple:
@@ -90,7 +91,11 @@ def draw_rois(img: np.ndarray, scale: float, highlight: str | None) -> Image.Ima
     d = ImageDraw.Draw(out)
     lw = max(2, round(max(out.size) / 350))
     for name, (x, y, w, h) in cfg.rois.items():
-        col = ROI_COLOURS.get(name, ELECTRODE_COLOUR)
+        col = (
+            CHECK_COLOUR
+            if name.startswith(pipeline.CHECK_PREFIX)
+            else ROI_COLOURS.get(name, ELECTRODE_COLOUR)
+        )
         box = [x / scale, y / scale, (x + w) / scale, (y + h) / scale]
         d.rectangle(box, outline=col, width=lw * (2 if name == highlight else 1))
         d.text((box[0] + 3, box[1] + 2), name, fill=col)
@@ -100,6 +105,41 @@ def draw_rois(img: np.ndarray, scale: float, highlight: str | None) -> Image.Ima
 def display_width(img: np.ndarray) -> int | str:
     """Portrait previews at a fixed width so they do not fill several screens."""
     return 420 if img.shape[0] > img.shape[1] else "stretch"
+
+
+def show_checks(checks: pd.DataFrame | None) -> None:
+    """Table and verdict of the check tiles."""
+    if checks is None or checks.empty:
+        return
+    st.markdown("**Check tiles** · decoded value against the tile's own reference")
+    cols = [
+        c
+        for c in (
+            "check region",
+            "tile",
+            "channel",
+            "reference",
+            "decoded",
+            "deviation_pct",
+            "value_here",
+            "value_at_checker",
+        )
+        if c in checks
+    ]
+    st.dataframe(checks[cols].round(4), hide_index=True)
+    worst = checks.loc[checks.deviation_pct.abs().idxmax()]
+    if checks.flag.any():
+        st.warning(
+            f"{worst['check region']} reads {worst.deviation_pct:+.1f} % off its reference "
+            f"({worst.channel} channel). The camera's response depends on where a tile is: "
+            "absolute reflectances, and the CIELAB values built on them, are uncertain by "
+            "about this much. Contrast ratios and response times are far less affected."
+        )
+    else:
+        st.success(
+            f"Check tiles within ±{pipeline.CHECK_LIMIT_PCT:.0f} % of their references "
+            f"(worst {worst.deviation_pct:+.1f} %): no sign of a position-dependent response."
+        )
 
 
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
@@ -209,14 +249,30 @@ with tabs[1]:
                 int(ss.preview_k),
                 help="Draw on a frame where every region is clearly visible.",
             )
-            electrodes = [n for n in cfg.rois if n not in ref_names]
-            options = ref_names + electrodes + ["＋ new electrode region"]
+            electrodes = pipeline.electrode_regions(cfg, ref_names)
+            checks = list(pipeline.check_regions(cfg))
+            options = ref_names + electrodes + checks + ["＋ new electrode region", "＋ check tile"]
             target = st.radio(
                 "Region to draw", options, key="target", format_func=lambda n: n.replace("_", " ")
             )
             if target == "＋ new electrode region":
                 new = st.text_input("Name of the new region", "WE")
                 target = new.strip() or "WE"
+            elif target == "＋ check tile":
+                tile = st.selectbox(
+                    "Which checker tile is repeated?",
+                    ref_names,
+                    index=1 if len(ref_names) > 1 else 0,
+                    format_func=lambda n: n.replace("_", " "),
+                )
+                target = pipeline.CHECK_PREFIX + tile
+                st.caption(
+                    "A check tile is a second, identical tile placed elsewhere, ideally next "
+                    "to the electrode, in the same surroundings. The app decodes it with the "
+                    "curve fitted on the checker; if it does not come back at its own value, "
+                    "the camera's response depends on position (local tone mapping or uneven "
+                    "light), and absolute reflectances are uncertain by that much."
+                )
             st.caption(
                 "Drag a rectangle on the image. The checker tiles go from white to "
                 "black; draw well inside each tile, away from its edges and from "
@@ -261,7 +317,7 @@ with tabs[1]:
                 invalidate()
                 st.rerun()
         cfg.patches = [n for n in ref_names if n in cfg.rois]
-        cfg.electrodes = [n for n in cfg.rois if n not in ref_names]
+        cfg.electrodes = pipeline.electrode_regions(cfg, ref_names)
         if cfg.rois and len(cfg.patches) < 3:
             st.warning("Draw at least three checker tiles (four is better) to fit the curve.")
         if cfg.rois and not cfg.electrodes:
@@ -319,6 +375,14 @@ with tabs[2]:
                 "rec709": "Rec. 709 standard (fixed)",
                 "bt1886": "BT.1886, γ = 2.4 (fixed)",
             }
+            st.warning(
+                "**Encoded video.** Contrast ratios and response times are reliable to a few "
+                "per cent; absolute reflectance and CIELAB (ΔE) are not. In a MotionCam MP4 "
+                "validated against its own RAW frames, the app's local tone mapping made the "
+                "electrode read about 30 % brighter than the checker predicted, and the blue "
+                "channel showed kinetics the sensor never saw. Add a check tile next to the "
+                "electrode (tab 2) to measure this in your set-up, and use RAW for absolute values."
+            )
             m = st.selectbox(
                 "Transfer curve", models, index=models.index(cfg.model), format_func=labels.get
             )
@@ -341,12 +405,14 @@ with tabs[2]:
 
     ready = bool(cfg.source) and len(cfg.patches) >= 3
     if st.button("Fit on the first frames", type="primary", disabled=not ready):
+        keep = list(cfg.patches) + list(pipeline.check_regions(cfg))
         sub = pipeline.Config(
-            **{**cfg.__dict__, "rois": {k: cfg.rois[k] for k in cfg.patches}, "electrodes": []}
+            **{**cfg.__dict__, "rois": {k: cfg.rois[k] for k in keep}, "electrodes": []}
         )
         with st.spinner("Reading the first frames…"):
             st_first = pipeline.extract_stats(sub, max_frames=cfg.calib_frames)
             ss.preview_cal = pipeline.calibrate(st_first, sub)
+            ss.preview_checks = pipeline.check_tiles(st_first, ss.preview_cal, sub)
     cal = ss.get("preview_cal")
     if cal is not None:
         rows = [
@@ -375,6 +441,7 @@ with tabs[2]:
             )
         for w in cal.fit.warnings:
             st.warning(w)
+        show_checks(ss.get("preview_checks"))
         a, b = st.columns([2, 1])
         a.pyplot(plots.calibration(cal))
         b.pyplot(plots.profile(cal))
@@ -489,6 +556,15 @@ with tabs[4]:
         )
         for w in f.warnings:
             st.warning(w)
+        video_src = pipeline.source_kind(cfg.source) == "video"
+        checks = pipeline.check_tiles(ss.stats, cal, cfg) if pipeline.check_regions(cfg) else None
+        show_checks(checks)
+        if video_src and checks is None:
+            st.info(
+                "No check tile in this recording. On encoded video the camera may respond "
+                "differently at the electrode than at the checker (local tone mapping); a "
+                "second copy of a tile next to the electrode measures it."
+            )
         for el in cfg.electrodes:
             sat = refl[f"{el}_sat"].max()
             if sat > 0.001:
@@ -551,7 +627,9 @@ with tabs[4]:
         figures["traces"] = plots.fig_png(plots.traces(refl, cfg.electrodes, e, ss.offset))
         figures["calibration"] = plots.fig_png(plots.calibration(cal))
         figures["gamma_profile"] = plots.fig_png(plots.profile(cal))
-        man = pipeline.manifest(cfg, cal, e, ss.offset if e is not None else None)
+        if checks is not None and not checks.empty:
+            tables["check_tiles"] = checks
+        man = pipeline.manifest(cfg, cal, e, ss.offset if e is not None else None, checks)
         st.download_button(
             "Download results (zip: CSV, figures, configuration, manifest)",
             pipeline.bundle(cfg, tables, figures, man),
@@ -576,6 +654,21 @@ with tabs[4]:
                 "rows hold the CIELAB coordinates and the colour differences.",
             )
             st.dataframe(nice[nice.channel.isin(show)], hide_index=True)
+            if video_src:
+                bad = checks is not None and not checks.empty and checks.flag.any()
+                st.warning(
+                    "Encoded video: CR, ΔOD and response times are the robust numbers here. "
+                    "Absolute reflectances, L*a*b* and ΔE depend on the camera app's processing"
+                    + (
+                        f"; the check tiles show {checks.deviation_pct.abs().max():.0f} % "
+                        "position-dependent error in this recording."
+                        if bad
+                        else ", which this recording cannot verify without a check tile."
+                        if checks is None
+                        else "; the check tiles found no position-dependent error."
+                    )
+                    + " Treat the B channel with caution: the app's colour matrix mixes it."
+                )
             st.caption(
                 "The error is the step-to-step scatter (repeatability). It does not "
                 "include the checker calibration error, which shifts every step alike. "
