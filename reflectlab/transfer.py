@@ -190,19 +190,28 @@ def _as_2d(encoded, reference):
 
 
 def _gains(L: np.ndarray, ref: np.ndarray, offset: bool):
-    """Per-channel least-squares gain (and offset) of L ≈ g·ref (+ o); returns g, o, SSE."""
+    """Per-channel gain (and offset) of L ≈ g·ref (+ o); returns g, o, SSE.
+
+    One objective throughout (audit #11): the residual in reference units,
+    r = (L − o)/g − ref, the quantity model comparison and the γ interval use. With
+    a = 1/g and b = −o/g it is linear, r = a·L + b − ref, so the gains that minimise it
+    come exactly from a least-squares regression of ref on L, and the SSE returned here
+    is the profile of that objective over the gains at the given curve.
+    """
     n_ch = L.shape[1]
     g, o = np.empty(n_ch), np.zeros(n_ch)
     sse = 0.0
     for j in range(n_ch):
         x, y = ref[:, j], L[:, j]
         if offset:
-            A = np.column_stack([x, np.ones_like(x)])
-            (g[j], o[j]), *_ = np.linalg.lstsq(A, y, rcond=None)
+            A = np.column_stack([y, np.ones_like(y)])
+            (a, b), *_ = np.linalg.lstsq(A, x, rcond=None)
         else:
-            g[j] = float(x @ y / (x @ x))
-        # Residual expressed in reference units, so the SSE is comparable across models.
-        r = (y - o[j]) / g[j] - x
+            a, b = float(y @ x / (y @ y)), 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            g[j] = 1.0 / a
+            o[j] = -b / a if offset else 0.0
+        r = a * y + b - x
         sse += float(r @ r)
     return g, o, sse
 
@@ -271,21 +280,36 @@ def fit_family(
     k0 = int(np.argmin(prof))
     # Refine inside the bracket around the grid minimum.
     b_lo, b_hi = grid[max(k0 - 1, 0)], grid[min(k0 + 1, grid.size - 1)]
-    res = optimize.minimize_scalar(sse, bounds=(b_lo, b_hi), method="bounded")
+    res = optimize.minimize_scalar(
+        sse, bounds=(b_lo, b_hi), method="bounded", options={"xatol": 1e-8}
+    )
     gamma = float(res.x)
     sse_min = float(res.fun)
 
     n = V.size
     k = 1 + V.shape[1] * (2 if offset else 1)
-    ci = None
+    ci, at_edge = None, False
     if n - k > 0 and sse_min > 0:
         # Profile-likelihood interval for one parameter: SSE ≤ SSE_min (1 + F/(n−k)).
+        # Its ends are found by root finding around the refined optimum (audit #12):
+        # the grid only brackets them, and an end beyond the search range is the range
+        # limit, flagged below.
         limit = sse_min * (1 + stats.f.ppf(0.95, 1, n - k) / (n - k))
-        inside = grid[prof <= limit]
-        if inside.size:
-            ci = (float(inside.min()), float(inside.max()))
+        ends = []
+        for side in (-1, 1):
+            pts = grid[grid < gamma][::-1] if side < 0 else grid[grid > gamma]
+            inner, end = gamma, None
+            for gm in pts:
+                if sse(gm) > limit:
+                    end = optimize.brentq(lambda x: sse(x) - limit, *sorted((inner, gm)), xtol=1e-9)
+                    break
+                inner = gm
+            if end is None:
+                end, at_edge = (lo if side < 0 else hi), True
+            ends.append(float(end))
+        ci = (ends[0], ends[1])
     fit = _finish(family, gamma, a, V, ref, decode_family(V, gamma, a), offset, 1, (grid, prof), ci)
-    if ci and (ci[0] <= lo + 1e-9 or ci[1] >= hi - 1e-9):
+    if ci and at_edge:
         fit.warnings.append("the γ interval reaches the search range: γ is poorly determined")
     if abs(gamma - lo) < 1e-3 or abs(gamma - hi) < 1e-3:
         fit.warnings.append(f"γ = {gamma:.3f} sits at the edge of the search range {gamma_range}")

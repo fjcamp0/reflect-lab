@@ -298,7 +298,37 @@ def calibrate(stats: pd.DataFrame, cfg: Config) -> Calibration:
             g[k], o[k], _ = transfer._gains(L, refs, frame_offset)
     else:
         g, o = np.tile(fit.gains, (n, 1)), np.tile(fit.offsets, (n, 1))
+    # A clipped tile can stay in order with the others and still bend the curve: warn
+    # (audit #20), with the share of frames where it is clipped.
+    for p in cfg.patches:
+        col = f"{p}_sat"
+        if col in stats:
+            frac = stats[col].to_numpy(float)
+            fit.warnings += tile_saturation_warnings(
+                {p: float(np.nanmax(frac[: max(1, cfg.calib_frames)]))},
+                frames=float(np.mean(frac > TILE_SAT_LIMIT)),
+            )
     return Calibration(fit, candidates, g, o, refs, list(cfg.patches), kind)
+
+
+# Share of a tile's pixels allowed to be saturated before the tile is not trusted.
+TILE_SAT_LIMIT = 0.001
+
+
+def tile_saturation_warnings(
+    sat: dict[str, float], limit: float = TILE_SAT_LIMIT, frames: float | None = None
+) -> list[str]:
+    """Warnings for calibration tiles whose saturated share of pixels exceeds `limit`."""
+    out = []
+    for name, f in sat.items():
+        if np.isfinite(f) and f > limit:
+            where = f"; clipped in {100 * frames:.0f} % of the frames" if frames else ""
+            out.append(
+                f"tile {name}: {100 * f:.1f} % of its pixels saturated in the calibration "
+                f"frames{where}. A clipped tile is not a reliable anchor: lower the "
+                "exposure, or leave the tile out"
+            )
+    return out
 
 
 CHECK_PREFIX = "check:"

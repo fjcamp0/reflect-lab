@@ -6,7 +6,7 @@ Each test names its finding (#n) in the audit report and reproduces the case it 
 import numpy as np
 import pytest
 
-from reflectlab import echem, pipeline
+from reflectlab import echem, pipeline, transfer
 from reflectlab.vendor import palmsens
 
 # ─── A1 · electrochemistry input ──────────────────────────────────────────────
@@ -168,3 +168,70 @@ def test_26_upload_temp_file_is_deleted(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         pipeline.load_echem(pipeline.Config(), b"nothing numeric", "y.txt")
     assert not list(tmp_path.iterdir())
+
+
+# ─── A3 · decoding and calibration ────────────────────────────────────────────
+
+GREYS = np.array([1.0, 0.438, 0.104, 0.02])
+
+
+def _noisy_tiles(seed, gamma=2.333, sd=0.004):
+    rng = np.random.default_rng(seed)
+    gains = np.array([0.7, 0.8, 0.6])
+    L = (GREYS[:, None] + 0.01) * gains
+    V = transfer.encode_family(L, gamma, transfer.FAMILIES["srgb-type"])
+    return np.clip(V + rng.normal(0, sd, V.shape), 0, 1)
+
+
+@pytest.mark.parametrize("offset", [False, True])
+def test_11_returned_gains_minimise_the_stated_objective(offset):
+    """#11: another gain at the same γ gave a lower SSE than the returned one."""
+    from scipy import optimize
+
+    V = _noisy_tiles(3)
+    fit = transfer.fit_family(V, GREYS, "srgb-type", offset=offset)
+    L = transfer.decode_family(V, fit.gamma, fit.a)
+    sse_fit = float(np.sum(fit.residuals**2))
+    for j in range(3):
+
+        def sse(p, j=j):
+            g, o = p[0], (p[1] if offset else 0.0)
+            return float(np.sum(((L[:, j] - o) / g - GREYS) ** 2))
+
+        x0 = [fit.gains[j], fit.offsets[j]] if offset else [fit.gains[j]]
+        best = optimize.minimize(
+            sse, x0, method="Nelder-Mead", options={"xatol": 1e-10, "fatol": 1e-14}
+        )
+        assert sse(x0) <= best.fun + 1e-12
+    # The profile is the same objective: its minimum is the fit's SSE.
+    assert np.isclose(min(fit.profile[1].min(), sse_fit), sse_fit, rtol=1e-6)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_12_gamma_interval_exists_and_holds_the_optimum(seed):
+    """#12: small noise gave no interval, or a zero-width one excluding the optimum."""
+    fit = transfer.fit_family(_noisy_tiles(seed, sd=2e-5), GREYS, "srgb-type", offset=True)
+    assert fit.gamma_ci95 is not None
+    lo, hi = fit.gamma_ci95
+    assert lo < fit.gamma < hi
+
+
+def test_20_saturated_tile_warns():
+    """#20: a clipped calibration tile was used without a warning."""
+    w = pipeline.tile_saturation_warnings({"white": 0.4, "black": 0.0}, limit=0.01)
+    assert w and "white" in w[0]
+    assert not pipeline.tile_saturation_warnings({"white": 0.0})
+
+
+def test_20_calibrate_reports_clipped_tile():
+    names = ["white", "medium_stone_grey", "dark_stone_grey", "black"]
+    cfg = pipeline.Config(source="x.mp4", patches=names, model="interpolation")
+    refs = pipeline.reference_checker(cfg).reference(True)
+    codes = transfer.srgb_encode(0.8 * refs[: len(names)])
+    row = {f"{n}_{c}": codes[i, j] for i, n in enumerate(names) for j, c in enumerate("RGB")}
+    row.update({f"{n}_sat": 0.0 for n in names})
+    row["white_sat"] = 0.3
+    import pandas as pd
+
+    cal = pipeline.calibrate(pd.DataFrame([row] * 5), cfg)
+    assert any("tile white" in w for w in cal.fit.warnings)
