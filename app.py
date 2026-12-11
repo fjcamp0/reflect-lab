@@ -145,7 +145,10 @@ def show_checks(checks: pd.DataFrame | None) -> None:
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 
 with st.sidebar:
-    st.image(str(HERE / "assets/bcmaterials_logo.png"), width=200)
+    # Both logos at one optical height, as in image-lab; BCMaterials in its short version.
+    lg = st.columns([1.25, 1], vertical_alignment="center")
+    lg[0].image(str(HERE / "assets/bcmaterials_logo_short.png"), width="stretch")
+    lg[1].image(str(HERE / "assets/med_group_logo.png"), width="stretch")
     st.markdown(
         f"**reflect-lab** {__version__}  \nReflectance spectroelectrochemistry "
         "from video, with a LEGO luminance checker."
