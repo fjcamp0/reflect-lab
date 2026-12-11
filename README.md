@@ -23,10 +23,30 @@ position-dependent response, and the optical record is coupled to the potentiost
 
 The code released with the article, by Tecnalia Research & Innovation, is
 [pgalantec/electrochromic_characterization](https://github.com/pgalantec/electrochromic_characterization)
-(MIT License). reflect-lab is an independent re-implementation written for the
-spectroelectrochemistry book that grew out of that work; it shares the method, not the code.
+(MIT License). reflect-lab is new code, written with that implementation in view: it is
+based on it as well as on the article, and its licence notice is in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 Please cite the article when you use either. `CITATION.cff` holds both references (GitHub's
 *Cite this repository* button).
+
+## How to cite
+
+<sub>reflect-lab is based on the method of Velasco *et al.*, *Electrochim. Acta* 525 (2025)
+146062 (https://doi.org/10.1016/j.electacta.2025.146062), and on its original code by
+Tecnalia, [pgalantec/electrochromic_characterization](https://github.com/pgalantec/electrochromic_characterization).
+Please cite the article as well.</sub>
+
+```bibtex
+@software{delcampo_reflectlab_2026,
+  author  = {del Campo, F. Javier},
+  title   = {reflect-lab: reflectance spectroelectrochemistry from camera video},
+  year    = {2026},
+  version = {1.0},
+  url     = {https://github.com/fjcamp0/reflect-lab},
+  license = {Apache-2.0},
+  note    = {Based on Velasco et al., Electrochim. Acta 525 (2025) 146062,
+             doi:10.1016/j.electacta.2025.146062}
+}
+```
 
 ## Install and run
 
@@ -67,6 +87,11 @@ copied. The full user guide is the **Manual** tab of the app (`MANUAL.md`).
    by hand), and shows the traces and the figures of merit. *Download results* gives a zip
    with the CSV tables, the figures, `config.yaml` and `manifest.yaml` (inputs fingerprinted,
    model and parameters used).
+6. **Two states.** Two frames or two photos (bleached and coloured): reflectance, CR, ΔOD,
+   CIELAB and ΔE of each state with uncertainties, and a **per-pixel ΔOD map** that shows
+   where and how evenly the electrode colours. From the map the app suggests an electrode
+   mask, protected from selection bias (its filled outline, or built on the first cycle and
+   used on the later ones), which you can accept or ignore.
 
 *Save configuration* in the sidebar keeps the regions and choices for the next recording
 made with the same set-up.
@@ -99,10 +124,18 @@ uv sync --extra test
 uv run pytest -q
 ```
 
+## Use of AI
+
+reflect-lab was designed by F. Javier del Campo and written with Claude Code (Anthropic).
+[`AI_USE.md`](AI_USE.md) says who did what, how the code and the method were checked, and
+what that means for users.
+
 ## Credits and licence
 
 `reflectlab/images.py` comes from [image-lab](https://github.com/fjcamp0/image-lab); the
 potentiostat and PSTrace readers in `reflectlab/vendor` and the CIELAB code come from the
-author's echem-lab and raw-image-analysis tools. Code under the Apache License 2.0. The logos in `assets/` are trademarks of
+author's echem-lab and raw-image-analysis tools. reflect-lab is based on Tecnalia's
+electrochromic_characterization (MIT License); its notice is in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Code under the Apache License 2.0. The logos in `assets/` are trademarks of
 their owners and are not covered by the licence; the fonts in `static/fonts` are under
 the SIL Open Font License.
