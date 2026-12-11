@@ -83,7 +83,8 @@ any, otherwise from the shape of the potential: held between a few jumps is a po
 record (CA), swept at a steady rate is a CV. The potential range alone does not decide it.
 If neither applies, choose CA or CV yourself. For a PalmSens session, choose the
 measurement and its scans; PSTrace restarts the time at each scan, and the scans chosen
-are joined on one clock. Potential steps are found in the current.
+are joined on one clock. Potential steps are found in the potential when the file has it,
+otherwise in the current: the onset of a spike or an abrupt reversal of its sign.
 
 ### 5 · Analysis
 *Run the analysis* reads every frame, fits, decodes and computes. Then:
@@ -101,7 +102,7 @@ Compares two states, for example oxidised (A, bleached) and reduced (B, coloured
 - **Two photos**, with the regions of tab 2 applied to both (frame them the same way).
 
 Gives the reflectance of each state (R, G, B, Y, L\*, a\*, b\*) and the differences: CR per
-channel and in Y, CR by WCAG, ΔOD, ΔL\*, Δa\*, Δb\*, ΔE\*ab and ΔE00, each with its
+channel and in Y, CR by WCAG (in Y, lighter over darker), ΔOD, ΔL\*, Δa\*, Δb\*, ΔE\*ab and ΔE00, each with its
 uncertainty and 95 % interval. The curve is fitted on the tiles of both states and the gains
 per sample, so two photos with different exposure remain comparable.
 
@@ -110,12 +111,13 @@ per sample, so two photos with different exposure remain comparable.
 | Quantity | Definition |
 |---|---|
 | CR | R_bleached / R_coloured (eq. 1 of Velasco et al. 2025) |
-| CR (WCAG, eq. 3) | (Y_light + 0.05) / (Y_dark + 0.05), for luminance |
+| CR (WCAG, eq. 3) | (Y_light + 0.05) / (Y_dark + 0.05), luminance only, lighter over darker, so ≥ 1 |
+| CR offset | (R_bleached + 0.05) / (R_coloured + 0.05) per channel (R, G, B, Y): the same arithmetic, directional, and not WCAG contrast |
 | ΔOD | log₁₀(R_bleached / R_coloured) |
 | t90, t95 | time after the potential step at which 90 % or 95 % of the optical change has happened |
-| τ | time constant of a first-order fit, R(t) = R∞ + (R₀ − R∞) e^(−(t − t_s)/τ) |
-| Q | ∫ I dt over the step |
-| η | ΔOD / (Q/A), at 95 % of the change. In reflection the light crosses the film twice: not directly comparable with η in transmission. |
+| τ | time constant of a first-order fit, R(t) = R∞ + (R₀ − R∞) e^(−(t − t_s)/τ), with τ > 0. Not given (empty, `tau_note` says why) when the change is not five times the sample-to-sample noise, the fit fails, or τ is longer than the step; t50–t95 are not given for such a change either. Empty values are left out of the summary. |
+| Q | ∫ I dt over the step, to its exact ends. A switch is a jump of the current: the current at a switch is that of the first sample after it (held back to the switch), and at the next switch that of the last sample before it. Empty, with `Q_note`, if the current record does not reach within two sampling intervals of both ends or has a gap of more than five. |
+| η | ΔOD95 / (Q95/A), for colouring and bleaching steps: ΔOD95 = log₁₀(R_bleached / R_coloured) between the reflectance at the switch and the reflectance reached at t95, Q95 the charge passed up to t95 (eq. 2 of Velasco et al. 2025, η = ΔA/Q, with the charge of a 95 % change). In reflection the light crosses the film twice: not directly comparable with η in transmission. |
 | L\*a\*b\*, ΔE\*ab, ΔE00 | CIELAB of the reflectances taken as linear sRGB under D65; CIE76 and CIEDE2000 differences |
 
 **Uncertainties.** In the analysis: mean ± SD over the repeated steps, and the 95 % confidence

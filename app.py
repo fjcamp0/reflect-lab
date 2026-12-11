@@ -639,10 +639,13 @@ with tabs[3]:
             ax.plot(e.t, e.I * 1e3, color=plots.BLUE, lw=0.8)
             ax.set_xlabel("t / s")
             if e.technique == "CA":
-                sw = merit.detect_switches(e.t, e.I)
+                sw = merit.detect_switches(e.t, e.I, e.E)
                 for s in sw:
                     ax.axvline(s, color=plots.ORANGE, lw=0.6)
-                st.caption(f"{len(sw)} potential steps found in the current.")
+                st.caption(
+                    f"{len(sw)} potential steps found in the "
+                    + ("potential." if e.E is not None else "current.")
+                )
         else:
             ax.plot(e.E, e.I * 1e3, color=plots.BLUE, lw=0.8)
             ax.set_xlabel("E / V")

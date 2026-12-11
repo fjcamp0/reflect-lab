@@ -427,7 +427,7 @@ def align_clock(t_opt, signal, e: echem.EChem) -> tuple[float, np.ndarray, np.nd
     """
     if e.t is None:
         raise ValueError("the electrochemical record has no time axis")
-    sw_e = merit.detect_switches(e.t, e.I)
+    sw_e = merit.detect_switches(e.t, e.I, e.E)
     sw_o = merit.detect_switches_optical(t_opt, signal)
     if not len(sw_e) or not len(sw_o):
         raise ValueError("no steps found in one of the records; set the offset by hand")
@@ -455,7 +455,7 @@ def step_merit(
     for el in cfg.electrodes:
         base = refl[f"{el}_RR"].to_numpy()
         if e is not None and e.t is not None:
-            sw = merit.detect_switches(e.t, e.I) - offset  # on the optical clock
+            sw = merit.detect_switches(e.t, e.I, e.E) - offset  # on the optical clock
             sw = sw[(sw > t[0]) & (sw < t[-1])]
             t_ec, I = e.t - offset, e.I
         else:
@@ -464,7 +464,9 @@ def step_merit(
             )
             t_ec, I = None, None
         for c in ("RR", "RG", "RB", "Y"):
-            st = merit.step_response(t, refl[f"{el}_{c}"], sw, t_ec, I, cfg.area_cm2)
+            st = merit.step_response(
+                t, refl[f"{el}_{c}"], sw, t_ec, I, cfg.area_cm2, luminance=c == "Y"
+            )
             st.insert(0, "channel", c.replace("R", "", 1) if c != "Y" else "Y")
             st.insert(0, "electrode", el)
             rows.append(st)
@@ -742,9 +744,10 @@ def two_states(
         derived = {
             **{("CR", c): (mA[j] / mB[j], dA[:, j] / dB[:, j]) for j, c in enumerate("RGB")},
             ("CR", "Y"): (colour.luminance(mA) / colour.luminance(mB), YA / YB),
+            # WCAG: lighter over darker, whichever state that is.
             ("CR (WCAG, eq. 3)", "Y"): (
-                (colour.luminance(mA) + 0.05) / (colour.luminance(mB) + 0.05),
-                (YA + 0.05) / (YB + 0.05),
+                float(merit.wcag_contrast(colour.luminance(mA), colour.luminance(mB))),
+                merit.wcag_contrast(YA, YB),
             ),
             **{
                 ("ΔOD", c): (np.log10(mA[j] / mB[j]), np.log10(dA[:, j] / dB[:, j]))

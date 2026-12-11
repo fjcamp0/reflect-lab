@@ -136,6 +136,18 @@ def test_switch_detection_and_first_order_response():
     # t95 of a first-order response is τ ln 20 ≈ 3τ.
     assert np.allclose(col.t95_s, 0.6 * np.log(20), rtol=0.08)
     assert np.allclose(col.CR, 2.5, rtol=0.01)
+    # Charge and η on the true switch times (0, 10, 20, … s, on samples). Current
+    # 1 mA e^(−t/τ): Q = 1 mC · τ (1 − e^(−10/τ)), Q95 = 0.95 mC · τ; area 0.1 cm².
+    # At t95, R = 43 colouring (100 → 40) and 97 bleaching (40 → 100), so
+    # η = log10(100/43) / (9.5 mC cm⁻² · τc) and log10(97/40) / (9.5 mC cm⁻² · τb).
+    steps = merit.step_response(t, R, np.arange(0, 80, half), t, I, area_cm2=0.1)
+    col = steps[steps.process == "colouring"]
+    ble = steps[steps.process == "bleaching"]
+    assert np.allclose(col.Q_C, -1e-3 * 0.6 * (1 - np.exp(-half / 0.6)), rtol=0.01)
+    assert np.allclose(ble.Q_C, 1e-3 * 1.0 * (1 - np.exp(-half / 1.0)), rtol=0.01)
+    assert np.allclose(col.Q95_C, -0.95e-3 * 0.6, rtol=0.01)
+    assert np.allclose(col.eta_cm2_C, np.log10(100 / 43) / (9.5e-3 * 0.6), rtol=0.015)
+    assert np.allclose(ble.eta_cm2_C, np.log10(97 / 40) / (9.5e-3 * 1.0), rtol=0.015)
 
 
 def test_spelec_side_by_side_and_stacked(tmp_path):
