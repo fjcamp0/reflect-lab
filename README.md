@@ -124,6 +124,12 @@ uv sync --extra test
 uv run pytest -q
 ```
 
+## Funding
+
+The work behind reflect-lab and its article was partially funded by the Basque Government
+through the Elkartek project SMARTEYE (KK-2023/00021), and by the Spanish Ministry of Science and Innovation through grants
+RED2022-134120-T, PID2020-113154RB-C22 and PID2023-148218OB-C21.
+
 ## Use of AI
 
 reflect-lab was designed by F. Javier del Campo and written with Claude Code (Anthropic).
