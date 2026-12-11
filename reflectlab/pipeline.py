@@ -811,6 +811,24 @@ def state_kind(cfg: Config, state: State) -> str:
     return "raw" if source_kind(cfg.source) in ("raw", "raw_image") else "encoded"
 
 
+def state_calibration(cfg: Config, state: State, n_avg: int = 3):
+    """(samples, calibration, config) of one state, calibrated on its own tiles.
+
+    The configuration is the run's, with the state's own source (so its decoder follows
+    it, audit #14), its samples as calibration frames and a gain per sample.
+    """
+    s = state_samples(cfg, state, n_avg)
+    cs = Config(
+        **{
+            **asdict(cfg),
+            "source": state.path or cfg.source,
+            "calib_frames": len(s),
+            "gains_per_frame": True,
+        }
+    )
+    return s, calibrate(s, cs), cs
+
+
 def _tile_range_warnings(stats: pd.DataFrame, cfg: Config, label: str) -> list[str]:
     """Electrodes whose codes fall outside the tiles' range in a state: extrapolated."""
     out = []
@@ -851,23 +869,15 @@ def two_states(
     they describe one frame or one spot, not the error of the mean, and do not include
     the calibration error. n_samples is the effective number of samples.
     """
-    sa, sb = state_samples(cfg, a, n_avg), state_samples(cfg, b, n_avg)
-    sa["state"], sb["state"] = a.label, b.label
+    samples: dict[str, pd.DataFrame] = {}
     kinds = {a.label: state_kind(cfg, a), b.label: state_kind(cfg, b)}
     warns: list[str] = []
     cals, refls, checks = {}, [], []
     mode = "each state on its own tiles"
     try:
-        for st, s in ((a, sa), (b, sb)):
-            cs = Config(
-                **{
-                    **asdict(cfg),
-                    "source": st.path or cfg.source,
-                    "calib_frames": len(s),
-                    "gains_per_frame": True,
-                }
-            )
-            cal_s = calibrate(s, cs)
+        for st in (a, b):
+            s, cal_s, cs = state_calibration(cfg, st, n_avg)
+            samples[st.label] = s
             cals[st.label] = cal_s
             r = reflectance(s, cal_s, cs)
             r["state"] = st.label
@@ -884,6 +894,11 @@ def two_states(
                 "one encoded state cannot share a curve"
             ) from exc
         mode = "one curve for both states, a gain per sample"
+        for st in (a, b):
+            if st.label not in samples:
+                samples[st.label] = state_samples(cfg, st, n_avg)
+        sa, sb = samples[a.label], samples[b.label]
+        sa["state"], sb["state"] = a.label, b.label
         warns = [f"own-tile calibration failed ({exc}): {mode}"]
         stats = pd.concat([sa, sb], ignore_index=True)
         c2 = Config(
@@ -903,7 +918,7 @@ def two_states(
         for st, s in ((a, sa), (b, sb)):
             warns += _tile_range_warnings(s, cfg, st.label)
     refl = pd.concat(refls, ignore_index=True)
-    weights = pd.concat([sa, sb], ignore_index=True)
+    weights = pd.concat([samples[a.label], samples[b.label]], ignore_index=True)
     rng = np.random.default_rng(seed)
     state_rows, diff_rows = [], []
     for el in cfg.electrodes:
