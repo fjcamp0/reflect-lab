@@ -4,6 +4,7 @@ Each test names its finding (#n) in the audit report and reproduces the case it 
 """
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from reflectlab import echem, pipeline, transfer
@@ -235,3 +236,47 @@ def test_20_calibrate_reports_clipped_tile():
 
     cal = pipeline.calibrate(pd.DataFrame([row] * 5), cfg)
     assert any("tile white" in w for w in cal.fit.warnings)
+
+
+def _cal_bt1886(n):
+    fit = transfer.fit_standard(
+        np.array([[0.1] * 3, [0.5] * 3, [0.9] * 3]), np.array([0.1, 0.5, 0.9]), "bt1886"
+    )
+    fit.gains, fit.offsets = np.ones(3), np.zeros(3)
+    return pipeline.Calibration(
+        fit, [fit], np.ones((n, 3)), np.zeros((n, 3)), np.eye(3), [], "video"
+    )
+
+
+def test_06_heterogeneous_electrode_decoded_before_averaging():
+    """#6: equal areas at codes 0 and 255 under BT.1886 gave 0.1895 instead of 0.5."""
+    from reflectlab import video
+
+    bgr = np.zeros((10, 20, 3), np.uint8)
+    bgr[:, 10:] = 255
+    st = video._encoded_crop_stats(bgr, {"WE": (0, 0, 20, 10)}, hist={"WE"})
+    row = {k: (v if k.endswith(("_sat", "_hist")) else v / 255) for k, v in st.items()}
+    stats = pd.DataFrame([{"t_s": 0.0, **row}])
+    cfg = pipeline.Config(source="x.mp4", electrodes=["WE"])
+    R = pipeline.reflectance(stats, _cal_bt1886(1), cfg)
+    assert np.allclose(R[["WE_RR", "WE_RG", "WE_RB"]].to_numpy(), 0.5, atol=1e-9)
+
+
+def test_06_extract_stats_carries_histograms_and_decodes(tmp_path):
+    """The whole path: a textured electrode in an encoded video reads its mean linear light."""
+    import cv2
+
+    path = tmp_path / "tex.avi"
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"FFV1"), 10.0, (40, 20))
+    if not vw.isOpened():
+        pytest.skip("FFV1 encoder not available")
+    img = np.zeros((20, 40, 3), np.uint8)
+    img[:, ::2] = 200  # stripes 0 / 200
+    for _ in range(3):
+        vw.write(img)
+    vw.release()
+    cfg = pipeline.Config(source=str(path), rois={"WE": [0, 0, 40, 20]}, electrodes=["WE"])
+    stats = pipeline.extract_stats(cfg)
+    R = pipeline.reflectance(stats, _cal_bt1886(len(stats)), cfg)
+    want = 0.5 * transfer.decode_standard(np.array([200 / 255]), "bt1886")[0]
+    assert np.allclose(R["WE_RG"], want, rtol=1e-9)

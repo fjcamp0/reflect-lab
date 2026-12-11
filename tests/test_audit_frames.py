@@ -146,7 +146,7 @@ def test_02_ambiguous_overlap_falls_back_to_one_pass(monkeypatch):
     stride keeps the right frames and the event stays at frame 320."""
     n, event = 600, 320
 
-    def fake_task(path, start, stop, rois):
+    def fake_task(path, start, stop, rois, hist=()):
         # Every seek lands four frames late: what the old code assumed without evidence.
         late = 4 if start else 0
         stop = n if stop is None else stop

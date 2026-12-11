@@ -303,7 +303,7 @@ def roi_mask(shape: tuple[int, int], roi: ROI, scale: float = 1.0) -> np.ndarray
 
 
 def frame_stats(
-    frame: np.ndarray, masks: dict[str, np.ndarray], sat: float, saturated=None
+    frame: np.ndarray, masks: dict[str, np.ndarray], sat: float, saturated=None, hist=()
 ) -> dict:
     """Mean of each channel inside each mask, and the fraction of saturated pixels.
 
@@ -319,6 +319,8 @@ def frame_stats(
             out[f"{name}_{ch}"] = float(px[:, k].mean())
         hit = saturated[m] if saturated is not None else np.any(px >= sat, axis=1)
         out[f"{name}_sat"] = float(np.mean(hit))
+        if name in hist and frame.dtype == np.uint8:
+            out[f"{name}{HIST}"] = code_histogram(px)
     return out
 
 
@@ -333,7 +335,7 @@ def _check_mask(mask: np.ndarray, shape: tuple[int, int], name: str) -> None:
         raise ValueError(f"region '{name}': the mask selects no pixel")
 
 
-def _extract_masks(source, rois, max_frames=None, progress=None):
+def _extract_masks(source, rois, max_frames=None, progress=None, hist=()):
     """Slow path for arbitrary boolean masks: whole frames, one at a time."""
     raw = isinstance(source, RawSequence)
     sat = RAW_SAT if raw else 254.5
@@ -353,7 +355,7 @@ def _extract_masks(source, rois, max_frames=None, progress=None):
                 else:
                     images.check_roi(tuple(r), (full[1], full[0]), f"region '{name}'")
                     masks[name] = roi_mask(frame.shape[:2], tuple(int(v) for v in r), scale)
-        rows.append({"t_s": t, **frame_stats(frame, masks, sat, saturated)})
+        rows.append({"t_s": t, **frame_stats(frame, masks, sat, saturated, hist)})
         if progress is not None:
             progress(k)
         if max_frames and k + 1 >= max_frames:
@@ -376,8 +378,24 @@ def default_workers() -> int:
     return max(1, min((os.cpu_count() or 2) - 2, 12))
 
 
-def _encoded_crop_stats(bgr: np.ndarray, rois: dict[str, ROI]) -> dict:
-    """Channel means (codes 0-255) and saturated fraction of each ROI of a BGR frame."""
+HIST = "_hist"  # column suffix: (3, 256) code histogram of a region, R, G, B
+
+
+def code_histogram(rgb_px: np.ndarray) -> np.ndarray:
+    """(3, 256) counts of each 8-bit code in each channel of (n, 3) RGB pixels.
+
+    Kept for the regions whose mean must be taken in linear light (audit #6): an
+    encoded code is decoded first and averaged after, which the histogram allows once
+    the curve is known, without keeping the pixels.
+    """
+    px = np.asarray(rgb_px).reshape(-1, 3)
+    dtype = np.uint16 if px.shape[0] < 65536 else np.uint32
+    return np.stack([np.bincount(px[:, j], minlength=256) for j in range(3)]).astype(dtype)
+
+
+def _encoded_crop_stats(bgr: np.ndarray, rois: dict[str, ROI], hist=()) -> dict:
+    """Channel means (codes 0-255) and saturated fraction of each ROI of a BGR frame;
+    for the regions named in `hist`, also their code histogram (see code_histogram)."""
     out = {}
     for name, (x, y, w, h) in rois.items():
         if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > bgr.shape[1] or y + h > bgr.shape[0]:
@@ -386,6 +404,8 @@ def _encoded_crop_stats(bgr: np.ndarray, rois: dict[str, ROI]) -> dict:
         m = c.reshape(-1, 3).mean(axis=0)
         out[f"{name}_R"], out[f"{name}_G"], out[f"{name}_B"] = float(m[2]), float(m[1]), float(m[0])
         out[f"{name}_sat"] = float(np.mean((c >= 255).any(axis=2)))
+        if name in hist:
+            out[f"{name}{HIST}"] = code_histogram(c[..., ::-1])
     return out
 
 
@@ -431,7 +451,7 @@ def _raw_task(path: str, names: list[str], numbers: list[int], fps: float, rois)
     return rows
 
 
-def _video_task(path: str, start: int, stop: int | None, rois) -> list[dict]:
+def _video_task(path: str, start: int, stop: int | None, rois, hist=()) -> list[dict]:
     """Worker: statistics of every video frame from `start` (as OpenCV seeks to it) to
     `stop` (None = to the end). Rows carry the nominal frame index in '_k'; the caller
     corrects it, because OpenCV's seek can land a frame off (see extract)."""
@@ -447,7 +467,7 @@ def _video_task(path: str, start: int, stop: int | None, rois) -> list[dict]:
             ok, bgr = cap.read()
             if not ok:
                 break
-            rows.append({"_k": k, **_encoded_crop_stats(bgr, rois)})
+            rows.append({"_k": k, **_encoded_crop_stats(bgr, rois, hist)})
             k += 1
     finally:
         cap.release()
@@ -522,7 +542,7 @@ def _stitch(segments: list[tuple[int, list[dict]]]) -> list[dict]:
     for start, rows in segments[1:]:
         if not rows:
             continue
-        cols = [c for c in rows[0] if c != "_k" and not c.endswith("_sat")]
+        cols = [c for c in rows[0] if c != "_k" and not c.endswith(("_sat", HIST))]
         prev = {r["_k"]: np.array([r[c] for c in cols]) for r in out[-3 * SEEK_OVERLAP :]}
         head = [r for r in rows if r["_k"] < start]
         best = _seek_shift(prev, head, cols)
@@ -557,6 +577,7 @@ def extract(
     max_frames: int | None = None,
     progress=None,
     workers: int | None = None,
+    hist=(),
 ):
     """Per-frame statistics of every ROI as a DataFrame (one row per frame kept).
 
@@ -564,10 +585,13 @@ def extract(
     boolean masks of the full-resolution frame (slow path). Encoded video gives codes
     0-255; RAW gives linear values with 1 = sensor saturation. progress(k) is called as
     work completes, with k the number of frames done minus one. workers = 1 runs
-    everything in this process.
+    everything in this process. Encoded video also gives, for the regions named in
+    `hist`, a '<name>_hist' column of code histograms (code_histogram); RAW is linear
+    and needs none.
     """
+    hist = frozenset(hist) if not isinstance(source, RawSequence) else frozenset()
     if any(isinstance(r, np.ndarray) for r in rois.values()):
-        return _extract_masks(source, rois, max_frames, progress)
+        return _extract_masks(source, rois, max_frames, progress, hist)
     for name, r in rois.items():
         if len(r) != 4 or not all(np.isfinite(float(v)) and float(v) == int(v) for v in r):
             raise ValueError(f"region '{name}': ROI {tuple(r)} must be four whole numbers")
@@ -598,7 +622,9 @@ def extract(
             last = None if (i == n_seg - 1 and not max_frames) else b
             begin = max(0, a - SEEK_OVERLAP) if i else 0
             # Every frame is read (decoding dominates); the stride is applied afterwards.
-            tasks.append((_video_task, (path, begin, last, rects), len(range(a, b, stride)), a))
+            tasks.append(
+                (_video_task, (path, begin, last, rects, hist), len(range(a, b, stride)), a)
+            )
     total = sum(t[2] for t in tasks)
     results, done = [], 0
 
@@ -650,7 +676,7 @@ def extract(
                 RuntimeWarning,
                 stacklevel=2,
             )
-            stitched = _video_task(path, 0, stop if max_frames else None, rects)
+            stitched = _video_task(path, 0, stop if max_frames else None, rects, hist)
         rows = [
             {"t_s": r["_k"] / fps, **{k: v for k, v in r.items() if k != "_k"}}
             for r in stitched

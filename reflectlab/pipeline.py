@@ -186,7 +186,8 @@ def extract_stats(cfg: Config, progress=None, max_frames: int | None = None) -> 
         return pd.DataFrame(rows).mean().to_frame().T
     src = open_source(cfg)
     rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
-    df = video.extract(src, rois, max_frames=max_frames, progress=progress)
+    # Electrodes keep code histograms, to be decoded before they are averaged (audit #6).
+    df = video.extract(src, rois, max_frames=max_frames, progress=progress, hist=cfg.electrodes)
     if isinstance(src, video.EncodedVideo):
         mean_cols = [c for c in df if c[-2:] in ("_R", "_G", "_B")]
         df[mean_cols] = df[mean_cols] / 255.0
@@ -388,6 +389,25 @@ def check_tiles(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFr
     return out
 
 
+def decoded_mean(stats: pd.DataFrame, name: str, fit: transfer.TransferFit) -> np.ndarray:
+    """(n, 3) mean decoded value of a region: decoded pixel by pixel, then averaged.
+
+    The curve is not linear, so decoding a mean code is not the mean of the decoded
+    pixels (audit #6: equal areas at codes 0 and 255 decode to 0.19, not 0.5, under
+    BT.1886). Encoded sources carry a code histogram per region and frame; each code is
+    decoded once and the histogram weights the result. Linear sources (RAW) and older
+    statistics without histograms fall back to decoding the mean, which is exact for
+    linear data.
+    """
+    col = f"{name}{video.HIST}"
+    V = stats[[f"{name}_{c}" for c in "RGB"]].to_numpy(float)
+    if col not in stats or stats[col].isna().any():
+        return fit.decode(V)
+    H = np.stack(stats[col].to_numpy()).astype(float)  # (n, 3, 256)
+    lut = fit.decode(np.repeat((np.arange(256) / 255.0)[:, None], 3, axis=1))  # (256, 3)
+    return np.einsum("ncb,bc->nc", H, lut) / H.sum(axis=2)
+
+
 def reflectance(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFrame:
     """Electrode reflectance per channel, in reference units, plus Y.
 
@@ -398,7 +418,7 @@ def reflectance(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFr
     out = pd.DataFrame({"t_s": stats.t_s})
     for e in cfg.electrodes:
         V = stats[[f"{e}_{c}" for c in "RGB"]].to_numpy()
-        R = (cal.fit.decode(V) - cal.offsets) / cal.gains
+        R = (decoded_mean(stats, e, cal.fit) - cal.offsets) / cal.gains
         for j, c in enumerate("RGB"):
             out[f"{e}_R{c}"] = R[:, j]
             out[f"{e}_enc{c}"] = V[:, j]  # as recorded, for comparison
@@ -641,7 +661,15 @@ def bundle(
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for name, df in tables.items():
-            z.writestr(f"{name}.csv", df.to_csv(index=False))
+            # Code histograms (audit #6) do not fit a CSV: they go to one .npz per table,
+            # an array of shape (frames, 3, 256) per region.
+            hcols = [c for c in df if str(c).endswith(video.HIST)]
+            z.writestr(f"{name}.csv", df.drop(columns=hcols).to_csv(index=False))
+            if hcols:
+                arrays = {c[: -len(video.HIST)]: np.stack(df[c].to_numpy()) for c in hcols}
+                npz = io.BytesIO()
+                np.savez_compressed(npz, **arrays)
+                z.writestr(f"{name}_code_histograms.npz", npz.getvalue())
         for name, png in figures.items():
             z.writestr(f"{name}.png", png)
         z.writestr("config.yaml", cfg.to_yaml())
@@ -719,11 +747,14 @@ def state_samples(cfg: Config, state: State, n_avg: int = 3) -> pd.DataFrame:
             ok, bgr = cap.read()
             if not ok:
                 break
-            st = video._encoded_crop_stats(bgr, rois)
+            st = video._encoded_crop_stats(bgr, rois, hist=cfg.electrodes)
             rows.append(
                 {
                     "t_s": i / fps,
-                    **{k: (v if k.endswith("_sat") else v / 255.0) for k, v in st.items()},
+                    **{
+                        k: (v if k.endswith(("_sat", video.HIST)) else v / 255.0)
+                        for k, v in st.items()
+                    },
                 }
             )
         cap.release()
