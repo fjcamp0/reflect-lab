@@ -57,7 +57,10 @@ def test_fit_recovers_gamma_with_gains_and_flare(encode, family, true_gamma):
     V = np.round(encode(L) * 255) / 255
     fit = transfer.fit_family(V, GREYS, family, offset=True)
     assert abs(fit.gamma - true_gamma) < 0.03
-    assert fit.gamma_ci95 is None or fit.gamma_ci95[0] <= true_gamma <= fit.gamma_ci95[1] + 0.02
+    # The interval must exist (audit: the test let a missing one pass) and hold the optimum.
+    assert fit.gamma_ci95 is not None
+    assert fit.gamma_ci95[0] < fit.gamma < fit.gamma_ci95[1]
+    assert fit.gamma_ci95[0] - 0.02 <= true_gamma <= fit.gamma_ci95[1] + 0.02
     assert np.allclose(fit.gains, gains, rtol=0.03)
 
 
