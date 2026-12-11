@@ -9,8 +9,11 @@ rendered by any viewer (postprocessed, orientation-corrected), origin
 top-left, x right, y down. Users never need to know what Bayer space is.
 
 For RAW files the library converts viewer ROIs to sensor (Bayer) coordinates
-internally, using the libraw flip value:
-    0 = no rotation, 3 = 180°, 5 = 90° CCW, 6 = 90° CW
+internally, using LibRaw's flip value (see orient() for the full convention):
+    0 = as stored, 3 = 180°, 5 = 90° CCW, 6 = 90° CW, and the mirrored 1, 2, 4, 7.
+
+The viewer image of a RAW file is the sensor's whole 2 × 2 Bayer cells, oriented:
+an odd last sensor row or column (an incomplete cell) is not part of it.
 """
 
 from __future__ import annotations
@@ -82,38 +85,113 @@ def bayer_channel_names(color_desc: str) -> dict[int, str]:
 
 # ─── Coordinate conversion: viewer ↔ sensor (Bayer) ──────────────────────────
 
+FLIP_VALUES = tuple(range(8))
+
+
+def _check_flip(flip: int) -> int:
+    flip = int(flip)
+    if flip not in FLIP_VALUES:
+        raise ValueError(f"unsupported LibRaw flip value {flip}; expected 0-7")
+    return flip
+
+
+def orient(a: np.ndarray, flip: int) -> np.ndarray:
+    """A sensor-oriented H × W (× C) array as a viewer shows it, for a LibRaw flip value.
+
+    LibRaw (as dcraw before it) stores the orientation as a bit mask, applied in this
+    order by its output stage (dcraw flip_index; https://www.libraw.ru/node/279):
+
+        bit 4: transpose (output row r, column c reads sensor row c, column r);
+        bit 2: then mirror the sensor rows (top ↔ bottom);
+        bit 1: then mirror the sensor columns (left ↔ right).
+
+    So 0 = as stored, 1 = mirrored left-right, 2 = mirrored top-bottom, 3 = 180°,
+    4 = transposed, 5 = 90° CCW, 6 = 90° CW, 7 = transposed about the other diagonal.
+    """
+    flip = _check_flip(flip)
+    if flip & 2:
+        a = a[::-1]
+    if flip & 1:
+        a = a[:, ::-1]
+    if flip & 4:
+        a = a.swapaxes(0, 1)
+    return a
+
+
+def viewer_shape(bayer_shape: tuple[int, int], flip: int) -> tuple[int, int]:
+    """(rows, cols) of the viewer image of a sensor of (rows, cols) = bayer_shape.
+
+    The shape passed is used as it is: give cell_area(shape) for the RAW viewer image.
+    """
+    H_s, W_s = bayer_shape
+    return (W_s, H_s) if _check_flip(flip) & 4 else (H_s, W_s)
+
+
+def cell_area(bayer_shape: tuple[int, int]) -> tuple[int, int]:
+    """The sensor shape cut to whole 2 × 2 Bayer cells (an odd last row/column dropped)."""
+    return (int(bayer_shape[0]) // 2) * 2, (int(bayer_shape[1]) // 2) * 2
+
 
 def viewer_roi_to_bayer(roi: ROI, flip: int, bayer_shape: tuple[int, int]) -> ROI:
     """Convert an (x, y, w, h) ROI from viewer coordinates to sensor
-    (raw_image_visible) coordinates. bayer_shape is (rows, cols)."""
+    (raw_image_visible) coordinates, for any LibRaw flip value (see orient()).
+
+    bayer_shape is the (rows, cols) of the sensor array the viewer image is made from.
+    The result covers exactly the sensor pixels the viewer shows inside the ROI.
+    """
+    flip = _check_flip(flip)
     H_s, W_s = bayer_shape
     x, y, w, h = roi
-    if flip == 0:
-        return roi
-    if flip == 3:  # 180°
-        return (W_s - x - w, H_s - y - h, w, h)
-    if flip == 5:  # viewer = sensor rotated 90° CCW
-        return (W_s - y - h, x, h, w)
-    if flip == 6:  # viewer = sensor rotated 90° CW
-        return (y, H_s - x - w, h, w)
-    print(f"[core.images] WARNING: unsupported flip={flip}; treating ROI as sensor coords.")
-    return roi
+    # Viewer rows [y, y + h) and columns [x, x + w), before the mirrors.
+    if flip & 4:  # viewer rows are sensor columns
+        r0, nr, c0, nc = x, w, y, h
+    else:
+        r0, nr, c0, nc = y, h, x, w
+    if flip & 2:
+        r0 = H_s - r0 - nr
+    if flip & 1:
+        c0 = W_s - c0 - nc
+    return (c0, r0, nc, nr)
 
 
 def bayer_roi_to_viewer(roi: ROI, flip: int, bayer_shape: tuple[int, int]) -> ROI:
     """Inverse of viewer_roi_to_bayer."""
+    flip = _check_flip(flip)
     H_s, W_s = bayer_shape
-    x, y, w, h = roi
-    if flip == 0:
-        return roi
-    if flip == 3:
-        return (W_s - x - w, H_s - y - h, w, h)
-    if flip == 5:
-        return (y, W_s - x - w, h, w)
-    if flip == 6:
-        return (H_s - y - h, x, h, w)
-    print(f"[core.images] WARNING: unsupported flip={flip}; returning ROI unchanged.")
-    return roi
+    c0, r0, nc, nr = roi
+    if flip & 2:
+        r0 = H_s - r0 - nr
+    if flip & 1:
+        c0 = W_s - c0 - nc
+    if flip & 4:
+        return (r0, c0, nr, nc)
+    return (c0, r0, nc, nr)
+
+
+def raw_levels(raw) -> tuple[np.ndarray, np.ndarray]:
+    """(black, white) levels of the four Bayer colour indices of a rawpy object.
+
+    White: camera_white_level_per_channel when rawpy gives four positive values (LibRaw
+    reports zeros when the file has none), else the global white_level for all four.
+    Raises ValueError when white − black is not positive for a colour present.
+    """
+    black = np.asarray(raw.black_level_per_channel, dtype=np.float64)
+    if black.size < 4:
+        black = np.resize(black if black.size else np.zeros(1), 4)
+    white = np.full(4, float(raw.white_level))
+    per = getattr(raw, "camera_white_level_per_channel", None)
+    if per is not None:
+        per = np.asarray(per, dtype=np.float64).ravel()
+        if per.size >= 4 and np.all(np.isfinite(per[:4])) and np.all(per[:4] > 0):
+            white = per[:4].copy()
+    used = np.unique(np.asarray(raw.raw_colors_visible[:2, :2]))
+    bad = [int(i) for i in used if not white[int(i)] - black[int(i)] > 0]
+    if bad:
+        raise ValueError(
+            f"RAW white level not above the black level for colour index {bad}: "
+            f"white {white.tolist()}, black {black.tolist()}"
+        )
+    return black[:4], white
 
 
 def resolve_roi_to_bayer(roi: dict | ROI, flip: int, bayer_shape: tuple[int, int]) -> ROI:
@@ -137,15 +215,17 @@ def resolve_roi_to_bayer(roi: dict | ROI, flip: int, bayer_shape: tuple[int, int
 
 
 def probe_raw(path: Path) -> dict:
-    """Return {bayer_shape, flip, viewer_size, color_desc} without full decode."""
+    """Return {bayer_shape, flip, viewer_size, color_desc} without full decode.
+
+    viewer_size is (w, h) of the oriented whole-cell area (see the module docstring)."""
     import rawpy
 
     with rawpy.imread(str(path)) as raw:
         shape = raw.raw_image_visible.shape
         flip = int(raw.sizes.flip)
         color_desc = raw.color_desc.decode("ascii") if raw.color_desc else "RGGB"
-    H_s, W_s = shape
-    viewer = (H_s, W_s) if flip in (5, 6) else (W_s, H_s)  # (w, h)
+    rows, cols = viewer_shape(cell_area(shape), flip)
+    viewer = (cols, rows)  # (w, h)
     return {"bayer_shape": shape, "flip": flip, "viewer_size": viewer, "color_desc": color_desc}
 
 
@@ -158,7 +238,9 @@ CLIP_WARN_FRACTION = 0.001
 
 def check_roi(roi: ROI, size: tuple[int, int], name: str) -> None:
     """Raise ValueError unless the (x, y, w, h) ROI lies inside an image of (w, h) = size."""
-    x, y, w, h = roi
+    if len(roi) != 4 or not all(np.isfinite(float(v)) and float(v) == int(v) for v in roi):
+        raise ValueError(f"{name}: ROI {tuple(roi)} must be four whole numbers (x, y, w, h).")
+    x, y, w, h = (int(v) for v in roi)
     W, H = size
     if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > W or y + h > H:
         raise ValueError(
@@ -199,17 +281,17 @@ def read_raw_stats(
         bayer = raw.raw_image_visible.copy()
         colors = raw.raw_colors_visible
         flip = int(raw.sizes.flip)
-        white_level = int(raw.white_level)
-        black_levels = [int(v) for v in raw.black_level_per_channel]
+        black_levels, white_levels = raw_levels(raw)
         color_desc = raw.color_desc.decode("ascii") if raw.color_desc else "RGGB"
 
     ch_names = bayer_channel_names(color_desc)
 
+    area = cell_area(bayer.shape)
+    bayer, colors = bayer[: area[0], : area[1]], colors[: area[0], : area[1]]
     if roi_viewer is not None:
-        H_s, W_s = bayer.shape
-        viewer = (H_s, W_s) if flip in (5, 6) else (W_s, H_s)
-        check_roi(roi_viewer, viewer, path.name)
-        rx, ry, rw, rh = viewer_roi_to_bayer(roi_viewer, flip, bayer.shape)
+        rows, cols = viewer_shape(area, flip)
+        check_roi(roi_viewer, (cols, rows), path.name)
+        rx, ry, rw, rh = viewer_roi_to_bayer(roi_viewer, flip, area)
         b = bayer[ry : ry + rh, rx : rx + rw]
         c = colors[ry : ry + rh, rx : rx + rw]
     else:
@@ -221,12 +303,12 @@ def read_raw_stats(
         if not np.any(mask):
             continue
         raw_vals = b[mask].astype(np.float64)
-        bl = black_levels[ch_idx] if len(black_levels) > ch_idx else 0
-        wl_eff = white_level - bl
+        bl, wl = float(black_levels[ch_idx]), float(white_levels[ch_idx])
+        wl_eff = wl - bl
         vals = np.clip(raw_vals - bl, 0 if clip_black else None, wl_eff)
         out[ch_names.get(ch_idx, f"CH{ch_idx}")] = _stats(
             vals,
-            raw_vals >= white_level - CLIP_MARGIN * wl_eff,
+            raw_vals >= wl - CLIP_MARGIN * wl_eff,
             raw_vals <= bl,
         )
     return out
