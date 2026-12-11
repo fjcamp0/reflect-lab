@@ -171,7 +171,15 @@ with st.sidebar:
         st.rerun()
 
 tabs = st.tabs(
-    ["1 · Source", "2 · Regions", "3 · Checker", "4 · Electrochemistry", "5 · Analysis", "About"]
+    [
+        "1 · Source",
+        "2 · Regions",
+        "3 · Checker",
+        "4 · Electrochemistry",
+        "5 · Analysis",
+        "6 · Two states",
+        "Manual",
+    ]
 )
 
 # ─── 1 · Source ───────────────────────────────────────────────────────────────
@@ -179,7 +187,9 @@ tabs = st.tabs(
 with tabs[0]:
     st.markdown(
         "Give the **full path** of the recording on this computer: an encoded video "
-        "(MP4, MOV), or the RAW frames of a RAW video as a folder or zip of DNG files."
+        "(MP4, MOV, AVI, MKV, M4V), the RAW frames of a RAW video as a folder or zip of DNG "
+        "files, or a single photo (JPEG, PNG, TIFF, BMP, DNG or another camera RAW) for the "
+        "two-state comparison. Valid formats and their limits: see the Manual tab."
     )
     path = st.text_input("Recording", cfg.source, placeholder=r"C:\...\experiment.mp4")
     path = path.strip().strip('"')
@@ -195,6 +205,7 @@ with tabs[0]:
             try:
                 kind = pipeline.source_kind(p)
                 c1, c2 = st.columns(2)
+                still = kind in ("image", "raw_image")
                 if kind == "raw":
                     fps = c1.number_input(
                         "Frame rate of the RAW sequence (frames/s)",
@@ -206,24 +217,41 @@ with tabs[0]:
                     if fps != cfg.fps:
                         cfg.fps = fps
                         invalidate()
-                stride = c2.number_input(
-                    "Use one frame in",
-                    1,
-                    100,
-                    int(cfg.stride),
-                    help="1 = every frame. Larger values make long recordings faster to analyse.",
+                stride = (
+                    cfg.stride
+                    if still
+                    else c2.number_input(
+                        "Use one frame in",
+                        1,
+                        100,
+                        int(cfg.stride),
+                        help="1 = every frame. Reading is fast (all cores); a larger value mainly "
+                        "makes the tables shorter.",
+                    )
                 )
                 if stride != cfg.stride:
                     cfg.stride = int(stride)
                     invalidate()
                 with st.spinner("Reading the recording…"):
                     info = cached_info(cfg.source, cfg.fps)
-                st.success(
-                    f"{'RAW sequence (linear)' if kind == 'raw' else 'Encoded video'} · "
-                    f"{info['frames']} frames · {info['fps']:.3f} frames/s · "
-                    f"{info['width']} × {info['height']} px"
-                )
-                if kind == "video":
+                label = {
+                    "raw": "RAW sequence (linear)",
+                    "video": "Encoded video",
+                    "image": "Photo (encoded)",
+                    "raw_image": "Photo (RAW, linear)",
+                }[kind]
+                if still:
+                    st.success(f"{label} · {info['width']} × {info['height']} px")
+                    st.info(
+                        "A single photo: draw the regions in tab 2, then compare it with a "
+                        "second photo in tab 6 (Two states)."
+                    )
+                else:
+                    st.success(
+                        f"{label} · {info['frames']} frames · {info['fps']:.3f} frames/s · "
+                        f"{info['width']} × {info['height']} px"
+                    )
+                if kind in ("video", "image"):
                     st.info(
                         "Encoded video: the app writes a transfer curve (gamma) into every "
                         "frame. The checker in tab 3 is used to undo it. If the app could "
@@ -246,13 +274,16 @@ with tabs[1]:
         st.caption("Tile names come from tab 3 (Checker), where you can define your own tiles.")
         left, right = st.columns([1, 2])
         with left:
-            ss.preview_k = st.slider(
-                "Frame shown",
-                0,
-                max(info["frames"] - 1, 0),
-                int(ss.preview_k),
-                help="Draw on a frame where every region is clearly visible.",
-            )
+            if info["frames"] > 1:
+                ss.preview_k = st.slider(
+                    "Frame shown",
+                    0,
+                    info["frames"] - 1,
+                    min(int(ss.preview_k), info["frames"] - 1),
+                    help="Draw on a frame where every region is clearly visible.",
+                )
+            else:
+                ss.preview_k = 0
             electrodes = pipeline.electrode_regions(cfg, ref_names)
             checks = list(pipeline.check_regions(cfg))
             options = ref_names + electrodes + checks + ["＋ new electrode region", "＋ check tile"]
@@ -400,11 +431,10 @@ with tabs[2]:
             cfg.per_channel_refs = per
             invalidate()
     with c2:
-        raw = (
-            bool(cfg.source)
-            and Path(cfg.source).exists()
-            and pipeline.source_kind(cfg.source) == "raw"
-        )
+        try:
+            raw = bool(cfg.source) and Path(cfg.source).exists() and pipeline.is_linear(cfg)
+        except ValueError:
+            raw = False
         if raw:
             st.info(
                 "RAW frames are linear: no curve is fitted, only a gain per channel "
@@ -569,6 +599,11 @@ with tabs[3]:
 
 with tabs[4]:
     problems = []
+    try:
+        if cfg.source and Path(cfg.source).exists() and pipeline.is_still_source(cfg):
+            problems.append("a single photo has no time course: use tab 6 (Two states)")
+    except ValueError:
+        pass
     if not cfg.source:
         problems.append("no recording (tab 1)")
     if len(cfg.patches) < 3:
@@ -616,7 +651,7 @@ with tabs[4]:
         )
         for w in f.warnings:
             st.warning(w)
-        video_src = pipeline.source_kind(cfg.source) == "video"
+        video_src = not pipeline.is_linear(cfg)
         checks = pipeline.check_tiles(ss.stats, cal, cfg) if pipeline.check_regions(cfg) else None
         show_checks(checks)
         if video_src and checks is None:
@@ -743,26 +778,152 @@ with tabs[4]:
                 )
             )
 
-# ─── About ────────────────────────────────────────────────────────────────────
+# ─── 6 · Two states ───────────────────────────────────────────────────────────
 
 with tabs[5]:
-    st.markdown("""
-**What it does.** Reflectance of an electrode over time, from a phone or camera video,
-coupled to the potentiostat record of the same experiment.
+    st.markdown(
+        "Compare **two states** of the electrode, for example oxidised (bleached) against "
+        "reduced (coloured): two frames of the recording, or two photos. Gives the reflectance "
+        "of each state and the differences: CR, ΔOD, L\\*a\\*b\\*, ΔE\\*ab and ΔE00."
+    )
+    ok_src = bool(cfg.source) and Path(cfg.source).exists()
+    try:
+        still_src = ok_src and pipeline.is_still_source(cfg)
+    except ValueError:
+        ok_src, still_src = False, False
+    missing = []
+    if not ok_src:
+        missing.append("a recording or a photo (tab 1)")
+    if len(cfg.patches) < 3:
+        missing.append("at least three checker tiles (tab 2)")
+    if not cfg.electrodes:
+        missing.append("an electrode region (tab 2)")
+    if missing:
+        st.info("Needed first: " + "; ".join(missing) + ".")
+    else:
+        modes = ["Two photos"] if still_src else ["Two frames of this recording", "Two photos"]
+        mode = st.radio("Compare", modes, horizontal=True)
+        c1, c2 = st.columns(2)
+        la = c1.text_input("Label of state A (taken as bleached)", "bleached (oxidised)")
+        lb = c2.text_input("Label of state B (taken as coloured)", "coloured (reduced)")
+        if la.strip() == lb.strip():
+            st.error("The two states need different labels.")
+        if mode.startswith("Two frames"):
+            info = cached_info(cfg.source, cfg.fps)
+            last = max(info["frames"] - 1, 1)
+            fa = c1.number_input("Frame of state A", 0, last, 0)
+            fb = c2.number_input("Frame of state B", 0, last, last // 2)
+            n_avg = st.number_input(
+                "Average each state over ± frames",
+                0,
+                50,
+                5,
+                help="Neighbouring frames give the frame-to-frame noise, used as the "
+                "uncertainty. Keep both windows inside a plateau.",
+            )
+            if info["fps"]:
+                st.caption(f"A at {fa / info['fps']:.2f} s, B at {fb / info['fps']:.2f} s.")
+            for col, k in ((c1, fa), (c2, fb)):
+                img, scale = cached_preview(cfg.source, cfg.fps, int(k))
+                col.image(draw_rois(img, scale, None), width=260)
+            sa = pipeline.State(la.strip(), frame=int(fa))
+            sb = pipeline.State(lb.strip(), frame=int(fb))
+        else:
+            pa = (
+                c1.text_input("Photo of state A", cfg.source if still_src else "")
+                .strip()
+                .strip('"')
+            )
+            pb = c2.text_input("Photo of state B", "").strip().strip('"')
+            n_avg = 0
+            st.caption(
+                "The regions drawn in tab 2 are used on both photos: frame the two shots the "
+                "same way (a stand helps). The uncertainty of each state is the non-uniformity "
+                f"of the region over {pipeline.stills.BLOCKS}² sub-blocks."
+            )
+            for col, pth in ((c1, pa), (c2, pb)):
+                if pth and Path(pth).exists() and pipeline.stills.is_still(pth):
+                    img, scale = pipeline.stills.display(pth)
+                    col.image(draw_rois(img, scale, None), width=260)
+                elif pth:
+                    col.error("Not an image file on this computer.")
+            sa = pipeline.State(la.strip(), path=pa or None)
+            sb = pipeline.State(lb.strip(), path=pb or None)
+        if st.button("Compare the two states", type="primary", disabled=la.strip() == lb.strip()):
+            try:
+                with st.spinner("Reading both states…"):
+                    ss.two = pipeline.two_states(cfg, sa, sb, n_avg=int(n_avg))
+                ss.two_labels = (sa.label, sb.label)
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+                ss.two = None
 
-**Why the checker.** Encoded video (MP4) is not linear in light: the app applies a
-transfer curve ("gamma"), white balance and a colour matrix. Grey tiles of known
-reflectance in the same frame let the curve be fitted and undone, frame by frame. RAW
-frames are linear and need only a gain per channel.
+    two = ss.get("two")
+    if two is not None and not missing:
+        f = two["calibration"].fit
+        st.caption(f"Curve: {f.model}; fitted on the tiles of both states, gains per sample.")
+        show_checks(two["checks"])
+        stt = two["states"].copy()
+        stt["value ± SD"] = [merit.fmt_pm(v, e) for v, e in zip(stt.value, stt.sd, strict=True)]
+        st.markdown("**Each state**")
+        st.dataframe(
+            stt.pivot_table(
+                index=["electrode", "quantity"],
+                columns="state",
+                values="value ± SD",
+                aggfunc="first",
+                sort=False,
+            ).reset_index(),
+            hide_index=True,
+        )
+        dif = two["differences"].copy()
+        dif["value ± SD"] = [merit.fmt_pm(v, e) for v, e in zip(dif.value, dif.sd, strict=True)]
+        dif["95 % interval"] = [
+            f"{merit.fmt_pm(lo, e).split(' ±')[0]} – {merit.fmt_pm(hi, e).split(' ±')[0]}"
+            for lo, hi, e in zip(dif.ci95_low, dif.ci95_high, dif.sd, strict=True)
+        ]
+        st.markdown(
+            f"**Differences** · A = {ss.two_labels[0]}, B = {ss.two_labels[1]}; "
+            "CR = R_A / R_B, Δ = B − A"
+        )
+        st.dataframe(
+            dif[["electrode", "quantity", "channel", "value ± SD", "95 % interval"]],
+            hide_index=True,
+        )
+        st.caption(
+            "Uncertainties propagate the scatter of each state's samples by Monte Carlo: they "
+            "describe one frame or one spot, not the error of the mean, and leave out the "
+            "calibration error common to both states. CIELAB treats the reflectances as linear "
+            "sRGB under D65."
+        )
+        if not pipeline.is_linear(cfg):
+            st.warning(
+                "Encoded video or photo: CR in G and Y is the robust number. In video 019 the "
+                "MP4 gave ΔE*ab 51 % higher than its own RAW frames (35 against 23), and CR in "
+                "R 14 % higher; the B channel was wrong. Use RAW for colour differences."
+            )
+        man = pipeline.manifest(cfg, two["calibration"], None, None, two["checks"])
+        man["two_states"] = {"A": ss.two_labels[0], "B": ss.two_labels[1]}
+        tables = {
+            "states": two["states"],
+            "differences": two["differences"],
+            "samples": two["samples"],
+        }
+        if two["checks"] is not None:
+            tables["check_tiles"] = two["checks"]
+        st.download_button(
+            "Download the comparison (zip)",
+            pipeline.bundle(
+                cfg,
+                tables,
+                {"calibration": plots.fig_png(plots.calibration(two["calibration"]))},
+                man,
+            ),
+            "reflectlab_two_states.zip",
+            on_click="ignore",
+        )
 
-**What it does not undo.** The colour matrix mixes the camera channels; in encoded video
-a channel (often blue) can show changes the sensor never saw. Prefer RAW, and treat
-channel-by-channel kinetics from encoded video with caution.
+# ─── Manual ───────────────────────────────────────────────────────────────────
 
-**Method.** The curve is fitted by least squares on all tiles and channels at once, with one
-gain per channel and an optional offset, and chosen by AICc. It is fitted once on the first
-frames; the gains are refitted on every frame. Velasco et al. (Electrochim. Acta, 2025)
-introduced the LEGO checker; this app refits it and uses measured tile reflectances.
-
-Code: Apache 2.0. Logos: trademarks of their owners, not covered by the licence.
-""")
+with tabs[6]:
+    st.markdown((HERE / "MANUAL.md").read_text(encoding="utf-8"))

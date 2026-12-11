@@ -358,17 +358,20 @@ def summary_table(steps: pd.DataFrame, colour: pd.DataFrame | None = None) -> pd
     return pd.DataFrame(rows)
 
 
+def fmt_pm(m: float, s: float) -> str:
+    """'mean ± SD' with the decimals set by two significant digits of the SD."""
+    if not np.isfinite(m):
+        return ""
+    if not np.isfinite(s) or s == 0:
+        return f"{m:.3g}"
+    dec = max(0, 1 - int(np.floor(np.log10(abs(s)))))
+    return f"{m:.{dec}f} ± {s:.{dec}f}"
+
+
 def format_summary(summary: pd.DataFrame) -> pd.DataFrame:
     """The summary as text: 'mean ± SD' with a sensible number of digits, n, and the CI."""
 
-    def fmt(m, s):
-        if not np.isfinite(m):
-            return ""
-        if not np.isfinite(s) or s == 0:
-            return f"{m:.3g}"
-        # Two significant digits of the SD set the decimals of both numbers.
-        dec = max(0, 1 - int(np.floor(np.log10(abs(s)))))
-        return f"{m:.{dec}f} ± {s:.{dec}f}"
+    fmt = fmt_pm
 
     out = summary[["electrode", "quantity", "channel", "process", "unit", "n"]].copy()
     out["mean ± SD"] = [fmt(m, s) for m, s in zip(summary["mean"], summary["sd"], strict=True)]

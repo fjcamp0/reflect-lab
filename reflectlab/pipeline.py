@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from reflectlab import checker, colorimetry, colour, echem, merit, transfer, video
+from reflectlab import checker, colorimetry, colour, echem, merit, stills, transfer, video
 
 RAW_SUFFIXES = {".zip", ".dng"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
@@ -71,9 +71,22 @@ class Config:
     clock_offset_s: float = 0.0  # t_echem = t_optical + offset
 
     def to_yaml(self) -> str:
-        """YAML text of the configuration."""
-        return yaml.safe_dump(
-            {"schema": SCHEMA, **asdict(self)}, sort_keys=False, allow_unicode=True
+        """YAML text of the configuration; short lists ([x, y, w, h]) on one line."""
+
+        class _Dumper(yaml.SafeDumper):
+            pass
+
+        def _list(dumper, data):
+            flow = all(not isinstance(v, (list, dict)) for v in data)
+            return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=flow)
+
+        _Dumper.add_representer(list, _list)
+        return yaml.dump(
+            {"schema": SCHEMA, **asdict(self)},
+            Dumper=_Dumper,
+            sort_keys=False,
+            allow_unicode=True,
+            width=100,
         )
 
     @classmethod
@@ -89,13 +102,29 @@ class Config:
 
 
 def source_kind(path: str | Path) -> str:
-    """'raw' for a DNG folder/zip, 'video' for an encoded video file."""
+    """'raw' (DNG folder or zip), 'video' (encoded video), 'raw_image' (one RAW file) or
+    'image' (one encoded photo: JPEG, PNG, TIFF, BMP)."""
     p = Path(path)
+    if stills.is_still(p):
+        return "raw_image" if stills.is_raw(p) else "image"
     if p.is_dir() or p.suffix.lower() in RAW_SUFFIXES:
         return "raw"
     if p.suffix.lower() in VIDEO_SUFFIXES:
         return "video"
-    raise ValueError(f"{p.name}: not a video ({sorted(VIDEO_SUFFIXES)}) nor a DNG folder/zip")
+    raise ValueError(
+        f"{p.name}: not a video ({', '.join(sorted(VIDEO_SUFFIXES))}), a DNG folder or zip, "
+        f"nor an image ({', '.join(sorted(stills.ENCODED_SUFFIXES | stills.RAW_SUFFIXES))})"
+    )
+
+
+def is_linear(cfg: Config) -> bool:
+    """True when the source is RAW (sequence or single file): no transfer curve to undo."""
+    return source_kind(cfg.source) in ("raw", "raw_image")
+
+
+def is_still_source(cfg: Config) -> bool:
+    """True when the source is a single image."""
+    return source_kind(cfg.source) in ("image", "raw_image")
 
 
 def open_source(cfg: Config):
@@ -107,6 +136,9 @@ def open_source(cfg: Config):
 
 def source_info(cfg: Config) -> dict:
     """Frames, fps and size of the source, as far as they can be known cheaply."""
+    if is_still_source(cfg):
+        w, h = stills.size(cfg.source)
+        return {"kind": source_kind(cfg.source), "frames": 1, "fps": 0.0, "width": w, "height": h}
     src = open_source(cfg)
     if isinstance(src, video.RawSequence):
         names = src._names()
@@ -127,6 +159,8 @@ def preview(cfg: Config, k: int = 0) -> tuple[np.ndarray, float]:
     RAW frames are shown with a grey-world balance and the sRGB curve, for display
     only; measurements never use this image.
     """
+    if is_still_source(cfg):
+        return stills.display(cfg.source)
     src = open_source(cfg)
     if isinstance(src, video.RawSequence):
         lin = src.read(src._names()[k])
@@ -143,6 +177,9 @@ def extract_stats(cfg: Config, progress=None, max_frames: int | None = None) -> 
     """Per-frame channel means of every ROI; values in [0, 1] (codes / 255 for video)."""
     if not cfg.rois:
         raise ValueError("no ROIs defined")
+    if is_still_source(cfg):
+        rows = stills.roi_samples(cfg.source, {k: tuple(r) for k, r in cfg.rois.items()})
+        return pd.DataFrame(rows).mean().to_frame().T
     src = open_source(cfg)
     rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
     df = video.extract(src, rois, max_frames=max_frames, progress=progress)
@@ -230,7 +267,7 @@ def calibrate(stats: pd.DataFrame, cfg: Config) -> Calibration:
     V0 = P[: max(1, cfg.calib_frames)].mean(axis=0)
     kind = source_kind(cfg.source)
 
-    if kind == "raw":
+    if kind in ("raw", "raw_image"):
         candidates = [transfer.fit_standard(V0, refs, "linear", cfg.offset)]
     elif cfg.model == "auto":
         candidates = transfer.compare_models(V0, refs, cfg.offset)
@@ -556,3 +593,170 @@ def bundle(
         z.writestr("config.yaml", cfg.to_yaml())
         z.writestr("manifest.yaml", yaml.safe_dump(man, sort_keys=False, allow_unicode=True))
     return buf.getvalue()
+
+
+# ─── Two states: oxidised against reduced, from two frames or two photos ──────
+
+
+@dataclass
+class State:
+    """One state of the electrode: a frame of the recording, or a photo."""
+
+    label: str
+    frame: int | None = None  # index in the recording (averaged with ± n_avg neighbours)
+    path: str | None = None  # a photo instead of a frame
+
+
+def state_samples(cfg: Config, state: State, n_avg: int = 3) -> pd.DataFrame:
+    """Samples of one state: neighbouring frames, or the sub-blocks of a photo.
+
+    Values in [0, 1] as extract_stats gives them. Frames: k − n_avg … k + n_avg (clipped
+    to the recording). Photo: stills.BLOCKS² spatial sub-blocks of every ROI.
+    """
+    rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
+    if state.path:
+        df = pd.DataFrame(stills.roi_samples(state.path, rois))
+        df["sample"] = "sub-block"
+        return df
+    if state.frame is None:
+        raise ValueError(f"{state.label}: give a frame or a photo")
+    src = open_source(cfg)
+    if isinstance(src, video.RawSequence):
+        import rawpy
+
+        names = src._names()
+        lo, hi = max(0, state.frame - n_avg), min(len(names), state.frame + n_avg + 1)
+        rows = []
+        for i in range(lo, hi):
+            data = src._bytes(names[i])
+            with rawpy.imread(data) as raw:
+                rows.append({"t_s": i / src.fps, **video._raw_crop_stats(raw, rois)})
+    else:
+        import cv2
+
+        cap = cv2.VideoCapture(str(src.path))
+        fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+        lo = max(0, state.frame - n_avg)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, lo)
+        rows = []
+        for i in range(lo, state.frame + n_avg + 1):
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            st = video._encoded_crop_stats(bgr, rois)
+            rows.append(
+                {
+                    "t_s": i / fps,
+                    **{k: (v if k.endswith("_sat") else v / 255.0) for k, v in st.items()},
+                }
+            )
+        cap.release()
+    if not rows:
+        raise ValueError(f"{state.label}: frame {state.frame} could not be read")
+    df = pd.DataFrame(rows)
+    df["sample"] = "frame"
+    return df
+
+
+def two_states(
+    cfg: Config, a: State, b: State, n_avg: int = 3, draws: int = 4000, seed: int = 0
+) -> dict:
+    """Compare two states of each electrode: reflectance, CR, ΔOD, CIELAB and ΔE.
+
+    A is taken as the bleached (oxidised, for WO3) state and B as the coloured one, so
+    CR = R_A / R_B. The transfer curve is fitted on the tiles of both states together and
+    the gains per sample, so two photos taken with different exposures stay comparable.
+    Uncertainties come from the scatter of each state's samples (frame-to-frame noise,
+    or the non-uniformity of the region in a photo), propagated by Monte Carlo with
+    `draws` normal draws per state: they describe one frame or one spot, not the error of
+    the mean, and do not include the calibration error common to both states.
+    """
+    sa, sb = state_samples(cfg, a, n_avg), state_samples(cfg, b, n_avg)
+    sa["state"], sb["state"] = a.label, b.label
+    stats = pd.concat([sa, sb], ignore_index=True)
+    c2 = Config(**{**asdict(cfg), "calib_frames": len(stats), "gains_per_frame": True})
+    cal = calibrate(stats, c2)
+    refl = reflectance(stats, cal, c2)
+    refl["state"] = stats["state"].to_numpy()
+    rng = np.random.default_rng(seed)
+    state_rows, diff_rows = [], []
+    for el in cfg.electrodes:
+        cols = [f"{el}_R{c}" for c in "RGB"]
+        A = refl.loc[refl.state == a.label, cols].to_numpy()
+        B = refl.loc[refl.state == b.label, cols].to_numpy()
+        mA, mB = A.mean(axis=0), B.mean(axis=0)
+        sA = A.std(axis=0, ddof=1) if len(A) > 1 else np.zeros(3)
+        sB = B.std(axis=0, ddof=1) if len(B) > 1 else np.zeros(3)
+        dA = np.clip(rng.normal(mA, sA, (draws, 3)), 1e-6, None)
+        dB = np.clip(rng.normal(mB, sB, (draws, 3)), 1e-6, None)
+        for lab, m, sd, d, n in ((a.label, mA, sA, dA, len(A)), (b.label, mB, sB, dB, len(B))):
+            Y = colour.luminance(d)
+            lab_d = colorimetry.linear_rgb_to_lab(d)
+            vals = {
+                **{c: (m[j], sd[j]) for j, c in enumerate("RGB")},
+                "Y": (float(colour.luminance(m)), float(Y.std())),
+                **{
+                    f"{c}*": (float(colorimetry.linear_rgb_to_lab(m)[j]), float(lab_d[:, j].std()))
+                    for j, c in enumerate("Lab")
+                },
+            }
+            for q, (v, e) in vals.items():
+                state_rows.append(
+                    {
+                        "electrode": el,
+                        "state": lab,
+                        "quantity": q,
+                        "value": float(v),
+                        "sd": float(e),
+                        "n_samples": n,
+                    }
+                )
+        YA, YB = colour.luminance(dA), colour.luminance(dB)
+        labA, labB = colorimetry.linear_rgb_to_lab(dA), colorimetry.linear_rgb_to_lab(dB)
+        nomA, nomB = colorimetry.linear_rgb_to_lab(mA), colorimetry.linear_rgb_to_lab(mB)
+        de00 = np.array([colorimetry.delta_e2000(x, y) for x, y in zip(labA, labB, strict=True)])
+        derived = {
+            **{("CR", c): (mA[j] / mB[j], dA[:, j] / dB[:, j]) for j, c in enumerate("RGB")},
+            ("CR", "Y"): (colour.luminance(mA) / colour.luminance(mB), YA / YB),
+            ("CR (WCAG, eq. 3)", "Y"): (
+                (colour.luminance(mA) + 0.05) / (colour.luminance(mB) + 0.05),
+                (YA + 0.05) / (YB + 0.05),
+            ),
+            **{
+                ("ΔOD", c): (np.log10(mA[j] / mB[j]), np.log10(dA[:, j] / dB[:, j]))
+                for j, c in enumerate("RGB")
+            },
+            ("ΔOD", "Y"): (
+                np.log10(colour.luminance(mA) / colour.luminance(mB)),
+                np.log10(YA / YB),
+            ),
+            **{
+                (f"Δ{c}*", "Lab"): (nomB[j] - nomA[j], labB[:, j] - labA[:, j])
+                for j, c in enumerate("Lab")
+            },
+            ("ΔE*ab", "Lab"): (
+                float(np.linalg.norm(nomB - nomA)),
+                np.linalg.norm(labB - labA, axis=1),
+            ),
+            ("ΔE00", "Lab"): (colorimetry.delta_e2000(nomA, nomB), de00),
+        }
+        for (q, ch), (v, d) in derived.items():
+            diff_rows.append(
+                {
+                    "electrode": el,
+                    "quantity": q,
+                    "channel": ch,
+                    "value": float(v),
+                    "sd": float(np.std(d)),
+                    "ci95_low": float(np.percentile(d, 2.5)),
+                    "ci95_high": float(np.percentile(d, 97.5)),
+                }
+            )
+    checks = check_tiles(stats, cal, c2) if check_regions(cfg) else None
+    return {
+        "states": pd.DataFrame(state_rows),
+        "differences": pd.DataFrame(diff_rows),
+        "samples": refl,
+        "calibration": cal,
+        "checks": checks,
+    }

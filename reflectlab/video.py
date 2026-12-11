@@ -181,6 +181,14 @@ class RawSequence:
             return [int(_FRAME_NO.search(n).group(1)) for n in names]
         return list(range(len(names)))
 
+    def _bytes(self, name: str):
+        """A frame's file as something rawpy.imread accepts (path or in-memory bytes)."""
+        p = Path(self.path)
+        if p.suffix.lower() == ".zip":
+            with zipfile.ZipFile(p) as z:
+                return io.BytesIO(z.read(name))
+        return str(p / name)
+
     def read(self, name: str) -> np.ndarray:
         """One frame as half-resolution linear RGB."""
         import rawpy

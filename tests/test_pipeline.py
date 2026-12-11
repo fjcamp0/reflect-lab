@@ -159,3 +159,36 @@ def test_user_defined_tiles(synthetic_video):
     bad = [*tiles[:2], {"name": "grey_A", "Y": 2.0}]
     errs = pipeline.validate_tiles(bad)
     assert any("unique" in e for e in errs) and any("between 0 and 1.5" in e for e in errs)
+
+
+def test_two_states_from_frames_and_photos(synthetic_video, tmp_path):
+    cfg = pipeline.Config(
+        source=str(synthetic_video),
+        fps=FPS,
+        rois={**{k: list(v) for k, v in PATCHES.items()}, "WE": list(WE)},
+        patches=list(PATCHES),
+        electrodes=["WE"],
+    )
+    # Frame 50 (t = 5 s): bleached plateau; frame 110 (t = 11 s): coloured, ~0.2006.
+    res = pipeline.two_states(
+        cfg, pipeline.State("bleached", frame=50), pipeline.State("coloured", frame=110), n_avg=2
+    )
+    d = res["differences"].set_index(["quantity", "channel"])
+    expected = R_BLEACHED / float(electrode_reflectance(np.array(11.0)))
+    assert d.loc[("CR", "G"), "value"] == pytest.approx(expected, rel=0.03)
+    assert d.loc[("ΔE*ab", "Lab"), "value"] > 10
+    # The same two states as photos (PNG frames written from the video).
+    from reflectlab import video
+
+    v = video.EncodedVideo(synthetic_video)
+    paths = []
+    for k in (50, 110):
+        f = tmp_path / f"frame{k}.png"
+        cv2.imwrite(str(f), cv2.cvtColor(v.frame(k), cv2.COLOR_RGB2BGR))
+        paths.append(str(f))
+    res2 = pipeline.two_states(
+        cfg, pipeline.State("bleached", path=paths[0]), pipeline.State("coloured", path=paths[1])
+    )
+    d2 = res2["differences"].set_index(["quantity", "channel"])
+    assert d2.loc[("CR", "G"), "value"] == pytest.approx(d.loc[("CR", "G"), "value"], rel=0.01)
+    assert pipeline.source_kind(paths[0]) == "image"
