@@ -1,11 +1,5 @@
 # reflect-lab
 
-<p><img src="assets/funding/MICIU_AEI.png" alt="Logos of the Ministerio de Ciencia, Innovación y Universidades and of the Agencia Estatal de Investigación" width="420"><br>
-<sub>Grants RED2022-134120-T and PID2020-113154RB-C22 funded by MICIU/AEI/10.13039/501100011033.</sub></p>
-
-<p><img src="assets/funding/MICIU_Cofinanciado_AEI.png" alt="Logos of the Ministerio de Ciencia, Innovación y Universidades, Cofinanciado por la Unión Europea, and of the Agencia Estatal de Investigación" width="420"><br>
-<sub>Grant PID2023-148218OB-C21 funded by MICIU/AEI/10.13039/501100011033 and by ERDF/EU.</sub></p>
-
 Reflectance spectroelectrochemistry from camera video. You film an electrode while a
 potentiostat switches it, with a small grey checker (four LEGO tiles) in the frame.
 reflect-lab undoes the transfer curve the camera app wrote into the video, turns the
@@ -130,14 +124,6 @@ uv sync --extra test
 uv run pytest -q
 ```
 
-## Funding
-
-Grants RED2022-134120-T and PID2020-113154RB-C22 funded by MICIU/AEI/10.13039/501100011033. Grant
-PID2023-148218OB-C21 funded by MICIU/AEI/10.13039/501100011033 and by ERDF/EU.
-
-The work behind reflect-lab and its article was also partially funded by the Basque Government
-through the Elkartek project SMARTEYE (KK-2023/00021).
-
 ## Use of AI
 
 reflect-lab was designed by F. Javier del Campo and written with Claude Code (Anthropic).
@@ -153,3 +139,14 @@ electrochromic_characterization (MIT License); its notice is in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Code under the Apache License 2.0. The logos in `assets/` are trademarks of
 their owners and are not covered by the licence; the fonts in `static/fonts` are under
 the SIL Open Font License.
+
+## Funding
+
+<p><img src="assets/funding/MICIU_AEI.png" alt="Logos of the Ministerio de Ciencia, Innovación y Universidades and of the Agencia Estatal de Investigación" width="420"><br>
+<sub>Grants RED2022-134120-T and PID2020-113154RB-C22 funded by MICIU/AEI/10.13039/501100011033.</sub></p>
+
+<p><img src="assets/funding/MICIU_Cofinanciado_AEI.png" alt="Logos of the Ministerio de Ciencia, Innovación y Universidades, Cofinanciado por la Unión Europea, and of the Agencia Estatal de Investigación" width="420"><br>
+<sub>Grant PID2023-148218OB-C21 funded by MICIU/AEI/10.13039/501100011033 and by ERDF/EU.</sub></p>
+
+The work behind reflect-lab and its article was also partially funded by the Basque Government
+through the Elkartek project SMARTEYE (KK-2023/00021).
