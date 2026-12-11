@@ -8,23 +8,47 @@ record, and gives the figures of merit of every potential step: contrast ratio, 
 t90, t95, first-order τ, charge and colouration efficiency. For cyclic voltammetry it
 gives the optical signal and its derivative against potential.
 
-It follows the method of Velasco et al., *Electrochim. Acta* (2025), which introduced the
-LEGO luminance checker, with three changes: the curve is fitted by least squares on all
-tiles and channels (not by Pearson r), the tile references can be measured reflectances
-instead of colour-guide codes, and the curve is fitted once while the gains follow the
-lamp frame by frame.
+It follows the method of Velasco *et al.* (2025), which introduced the LEGO luminance
+checker, with these changes: the curve is fitted by least squares on all tiles and channels
+or interpolated through them, the tile references can be measured reflectances, the curve is
+fitted once while the gains follow the lamp frame by frame, a check tile measures
+position-dependent response, and the optical record is coupled to the potentiostat's.
+
+## The article and the original code
+
+> J. Velasco, P. Galán, R. K. R. Gajjala, E. Fernández, J. Trimaille, J.-Y. Hihn, B. Lakard,
+> A. Álvarez-Gila, A. Picón, F. J. del Campo, *Image-based analysis of electrochromic
+> materials: Gamma correction with a LEGO luminance checker*, **Electrochimica Acta 525
+> (2025) 146062**. https://doi.org/10.1016/j.electacta.2025.146062
+
+The code released with the article, by Tecnalia Research & Innovation, is
+[pgalantec/electrochromic_characterization](https://github.com/pgalantec/electrochromic_characterization)
+(MIT License). reflect-lab is an independent re-implementation written for the
+spectroelectrochemistry book that grew out of that work; it shares the method, not the code.
+Please cite the article when you use either. `CITATION.cff` holds both references (GitHub's
+*Cite this repository* button).
 
 ## Install and run
 
-You need [uv](https://docs.astral.sh/uv/). Double-click the launcher for your system
-(`start.bat`, `start.command`, `start.sh`), or from a terminal:
+**Download** the repository (green *Code* button → *Download ZIP*, or a release), unzip it,
+and double-click the launcher for your system:
+
+| System  | Launcher         | First run |
+|---------|------------------|-----------|
+| Windows | `start.bat`      | Asks to install [uv](https://docs.astral.sh/uv/) if missing, then installs Python and the exact dependency versions of `uv.lock` (a few minutes). |
+| macOS   | `start.command`  | Same. A launcher from a downloaded zip is blocked the first time: right-click it, choose **Open**, confirm. |
+| Linux   | `start.sh`       | Same (`./start.sh` from a terminal, or double-click if your file manager runs scripts). |
+
+Later starts take a few seconds. The app opens in the browser at `http://localhost:8501`
+and runs on this computer only; closing the terminal window stops it. From a terminal the
+same thing is:
 
 ```bash
 uv run streamlit run app.py
 ```
 
-The app opens in the browser and runs on this computer only. Recordings are opened from
-their path: they are often several gigabytes and are never copied.
+Recordings are opened from their path: they are often several gigabytes and are never
+copied. The full user guide is the **Manual** tab of the app (`MANUAL.md`).
 
 ## Workflow
 
@@ -77,8 +101,8 @@ uv run pytest -q
 
 ## Credits and licence
 
-`reflectlab/images.py` comes from image-lab, which derives from raw-image-analysis
-(doctor-mirabilis); the potentiostat and PSTrace readers in `reflectlab/vendor` come from
-echem-lab. Code under the Apache License 2.0. The logos in `assets/` are trademarks of
+`reflectlab/images.py` comes from [image-lab](https://github.com/fjcamp0/image-lab); the
+potentiostat and PSTrace readers in `reflectlab/vendor` and the CIELAB code come from the
+author's echem-lab and raw-image-analysis tools. Code under the Apache License 2.0. The logos in `assets/` are trademarks of
 their owners and are not covered by the licence; the fonts in `static/fonts` are under
 the SIL Open Font License.

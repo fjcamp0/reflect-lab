@@ -1,0 +1,66 @@
+cff-version: 1.2.0
+message: >-
+  If you use reflect-lab, please cite the article that introduced the LEGO luminance
+  checker (preferred citation below) and, if useful, this software.
+title: "reflect-lab: reflectance spectroelectrochemistry from camera video"
+type: software
+authors:
+  - family-names: del Campo
+    given-names: F. Javier
+    affiliation: "BCMaterials, Basque Center for Materials, Applications and Nanostructures"
+version: 0.1.0
+date-released: 2026-12-11
+license: Apache-2.0
+repository-code: "https://github.com/fjcamp0/reflect-lab"
+keywords:
+  - spectroelectrochemistry
+  - electrochromism
+  - reflectance
+  - smartphone imaging
+  - gamma correction
+  - colorimetry
+preferred-citation:
+  type: article
+  title: "Image-based analysis of electrochromic materials: Gamma correction with a LEGO luminance checker"
+  authors:
+    - family-names: Velasco
+      given-names: Jon
+    - family-names: Galán
+      given-names: Pablo
+    - family-names: Gajjala
+      given-names: Rajendra Kumar R
+    - family-names: Fernández
+      given-names: Eduardo
+    - family-names: Trimaille
+      given-names: Justine
+    - family-names: Hihn
+      given-names: Jean-Yves
+    - family-names: Lakard
+      given-names: Boris
+    - family-names: Álvarez-Gila
+      given-names: Aitor
+    - family-names: Picón
+      given-names: Artzai
+    - family-names: del Campo
+      given-names: F. Javier
+  journal: Electrochimica Acta
+  volume: 525
+  start: 146062
+  year: 2025
+  doi: 10.1016/j.electacta.2025.146062
+references:
+  - type: software
+    title: electrochromic_characterization
+    abstract: >-
+      The original implementation of the LEGO luminance checker method, released with the
+      article by Tecnalia Research & Innovation (MIT License). reflect-lab is an independent
+      re-implementation and contains none of its code.
+    authors:
+      - family-names: Galán
+        given-names: Pablo
+      - family-names: Picón
+        given-names: Artzai
+      - family-names: Velasco
+        given-names: Jon
+    repository-code: "https://github.com/pgalantec/electrochromic_characterization"
+    license: MIT

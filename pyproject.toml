@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Reflectance spectroelectrochemistry from camera images and video, with a LEGO luminance checker and coupled electrochemical data."
 readme = "README.md"
 license = "Apache-2.0"
+authors = [{ name = "F. Javier del Campo" }]
+
 requires-python = ">=3.11"
 dependencies = [
   "numpy>=1.24",
@@ -21,6 +23,11 @@ dependencies = [
   "streamlit>=1.40",
   "streamlit-image-coordinates>=0.1.9",
 ]
+
+[project.urls]
+Repository = "https://github.com/fjcamp0/reflect-lab"
+Article = "https://doi.org/10.1016/j.electacta.2025.146062"
+"Original code" = "https://github.com/pgalantec/electrochromic_characterization"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "ruff>=0.6"]

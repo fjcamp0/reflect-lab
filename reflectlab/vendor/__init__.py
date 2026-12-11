@@ -1,5 +1,5 @@
 """
-Modules copied unchanged from echem-lab (doctor-mirabilis, commit 7b60e73), same author.
+Modules copied unchanged from echem-lab, the author's electrochemistry tool (Dec 2026).
 
 potentiostat.py  ← echem-lab/echemlab/io.py       text exports of any potentiostat
 palmsens.py      ← echem-lab/echemlab/palmsens.py PSTrace .pssession files

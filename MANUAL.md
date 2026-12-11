@@ -205,11 +205,21 @@ The two-state zip holds `states.csv`, `differences.csv`, `samples.csv`, the cali
 - A **check tile** next to the electrode costs nothing and measures how far the absolute values
   can be trusted.
 
-## Credits
+## Credits and how to cite
 
-The LEGO luminance checker was introduced by Velasco *et al.*, *Electrochim. Acta* (2025).
-reflect-lab re-implements and extends it: least-squares and interpolated curves, measured tile
-references, per-frame gains, check tiles, coupling to electrochemistry. Image reading comes from
-image-lab and raw-image-analysis, the potentiostat readers from echem-lab, CIEDE2000 follows
-Sharma, Wu and Dalal (2005). Code under the Apache License 2.0; logos are trademarks of their
-owners.
+The LEGO luminance checker was introduced in:
+
+J. Velasco, P. Galán, R. K. R. Gajjala, E. Fernández, J. Trimaille, J.-Y. Hihn, B. Lakard,
+A. Álvarez-Gila, A. Picón, F. J. del Campo, *Image-based analysis of electrochromic materials:
+Gamma correction with a LEGO luminance checker*, Electrochimica Acta 525 (2025) 146062,
+https://doi.org/10.1016/j.electacta.2025.146062
+
+Its original code, by Tecnalia Research & Innovation, is
+https://github.com/pgalantec/electrochromic_characterization (MIT License). reflect-lab
+re-implements and extends the method: least-squares and interpolated curves, measured tile
+references, per-frame gains, check tiles, coupling to electrochemistry, two-state comparison.
+Please cite the article when you use it.
+
+Image reading comes from image-lab and raw-image-analysis, the potentiostat readers from
+echem-lab; CIEDE2000 follows Sharma, Wu and Dalal, Color Res. Appl. 30 (2005) 21. Code under
+the Apache License 2.0; logos are trademarks of their owners.
