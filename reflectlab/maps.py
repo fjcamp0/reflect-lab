@@ -15,9 +15,9 @@ adjusts or ignores it.
 
 Selection bias. A mask built from the response and then used to measure that response
 favours pixels whose noise went the right way, and inflates CR and speeds. Two remedies:
-'geometry' keeps the filled outline of the suggestion and every pixel inside it, whatever
-it did; 'first cycle' builds the mask on the first cycle and measures the later ones only
-(the caller drops the first cycle's steps). See bias_controlled_mask.
+'geometry' keeps the outline of the suggestion, closed and filled, and every pixel inside
+it, whatever it did; 'first cycle' builds the mask on the first cycle and measures the
+later ones only (pipeline.step_merit drops the earlier steps). See bias_controlled_mask.
 
 Masks are stored in a configuration as run-length codes of their bounding box
 (mask_to_spec / mask_from_spec), so a YAML file carries them.
@@ -182,8 +182,10 @@ def suggest_mask(dod: np.ndarray, within: np.ndarray | None = None, open_px: int
     """Electrode mask suggested from a ΔOD map (map resolution).
 
     Otsu threshold on the map (inside `within`, if given: e.g. the electrode's rectangle
-    grown by a margin), then the largest connected region, holes filled, an opening and a
-    closing of `open_px` pixels. The sign is taken from the map: if most of it changed
+    grown by a margin), then the largest connected region, an opening and a closing of
+    `open_px` pixels. Holes are kept: pixels inside the electrode that did not respond
+    stay out of 'mask', which is still a response-selected mask; bias_controlled_mask
+    fills them for the 'geometry' strategy. The sign is taken from the map: if most of it changed
     negatively the threshold keeps the low side.
 
     Returns {'mask', 'threshold', 'sign', 'pixel_wise'}: 'pixel_wise' is the thresholded
@@ -198,55 +200,39 @@ def suggest_mask(dod: np.ndarray, within: np.ndarray | None = None, open_px: int
     sel = np.nan_to_num(d, nan=-np.inf) > thr
     st = ndimage.generate_binary_structure(2, 1)
     m = _largest(sel)
-    m = ndimage.binary_fill_holes(m)
     if open_px:
         m = ndimage.binary_opening(m, st, iterations=open_px)
         m = ndimage.binary_closing(m, st, iterations=open_px)
-        m = ndimage.binary_fill_holes(_largest(m))
+        m = _largest(m)
     return {"mask": m, "threshold": sign * thr, "sign": sign, "pixel_wise": sel}
 
 
 BIAS_STRATEGIES = ("geometry", "first cycle", "none")
 
 
-def bias_controlled_mask(suggestion: dict, strategy: str = "geometry") -> np.ndarray:
+def bias_controlled_mask(
+    suggestion: dict, strategy: str = "geometry", close_px: int = 3
+) -> np.ndarray:
     """The mask to measure with, under a selection-bias strategy.
 
-    'geometry': the filled outline of the suggestion, made convex, so every pixel inside the
-    electrode's outline counts, whatever its own response. 'first cycle' and 'none' return
-    the cleaned suggestion: with 'first cycle' the caller must build it from the first
-    cycle and measure the later cycles only (see later_steps).
+    'geometry': the outline of the suggestion, closed by `close_px` map pixels (bridging
+    dead spots that reach the edge) and filled, so every pixel inside the electrode's
+    outline counts, whatever its own response. 'first cycle' and 'none' return the
+    cleaned suggestion, holes and all: with 'first cycle' the caller builds it from the
+    first cycle and measures the later cycles only (pipeline.step_merit does, from
+    Config.first_cycle_end_s).
     """
     if strategy not in BIAS_STRATEGIES:
         raise ValueError(f"strategy must be one of {BIAS_STRATEGIES}")
     m = suggestion["mask"]
     if strategy == "geometry":
-        return convex_fill(m)
+        disk = np.hypot(*np.mgrid[-close_px : close_px + 1, -close_px : close_px + 1]) <= close_px
+        pad = np.pad(m, close_px + 1)
+        closed = ndimage.binary_closing(pad, disk)[
+            close_px + 1 : -close_px - 1, close_px + 1 : -close_px - 1
+        ]
+        return ndimage.binary_fill_holes(closed | m)
     return m
-
-
-def convex_fill(mask: np.ndarray) -> np.ndarray:
-    """The convex hull of a mask, filled: its outline, blind to what happens inside."""
-    from scipy.spatial import ConvexHull, Delaunay
-
-    ys, xs = np.nonzero(mask)
-    if ys.size < 3:
-        return mask.copy()
-    pts = np.column_stack([xs, ys]).astype(float)
-    # Pixel corners, so a one-pixel-wide shape still has an area.
-    pts = np.concatenate([pts + d for d in ((-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5))])
-    hull = Delaunay(pts[ConvexHull(pts).vertices])
-    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
-    gy, gx = np.mgrid[y0:y1, x0:x1]
-    inside = hull.find_simplex(np.column_stack([gx.ravel(), gy.ravel()])) >= 0
-    out = np.zeros_like(mask, dtype=bool)
-    out[y0:y1, x0:x1] = inside.reshape(gy.shape)
-    return out | mask
-
-
-def later_steps(steps, first_cycle_end_s: float):
-    """The steps that start after the first cycle: for a mask built on the first cycle."""
-    return steps[steps.t_switch_s > first_cycle_end_s] if "t_switch_s" in steps else steps
 
 
 def to_full_resolution(mask: np.ndarray, scale: float, shape: tuple[int, int]) -> np.ndarray:

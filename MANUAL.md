@@ -111,6 +111,33 @@ electrode darker than the darkest tile or brighter than the brightest in either 
 flagged: its reflectance there is extrapolated, and less certain. In a photo the sub-blocks
 are weighted by their area, and `n_samples` is their effective number.
 
+**Per-pixel ΔOD map.** Below the comparison, *Compute the ΔOD map* gives ΔOD = log₁₀(R_A / R_B)
+at every pixel, per channel and in Y, with the same two states and averaging. Each pixel is
+decoded with its own state's curve and gains before frames or pixels are averaged: RAW at half
+resolution (one value per Bayer cell), video and photos decoded and then binned 2 × 2. The map
+shows where and how evenly the electrode colours: edges, rings, spots that do not switch. Its
+colours are centred on ΔOD = 0 (white: no change). *Download the ΔOD map* gives a PNG per
+channel, the maps as `.npy` and `.tif` (float32, channels R, G, B, Y) and a README with the
+frames used.
+
+**Suggested electrode mask.** From the map the app suggests a mask for the electrode: an Otsu
+threshold inside the electrode's rectangle grown by a margin you choose (grow it until the whole
+electrode fits), the largest connected region, a light opening and closing. It is only a
+suggestion, drawn as an outline on the map: *Use this mask* makes the electrode be measured
+through it (in tab 5 and here), *Back to the rectangle* undoes it. A mask built from the
+response and then used to measure that response favours the pixels whose noise went the right
+way, and inflates CR and speeds. Choose how to avoid it:
+
+- **geometry** (default): the outline of the suggestion, closed by three map pixels and filled,
+  so every pixel inside the electrode counts, whatever it did. In a synthetic test where a third
+  of the electrode's spots did not switch, pixel-wise selection reported CR 21 % too high, the
+  cleaned suggestion 13 %, the geometry mask 0.9 %.
+- **first cycle**: make the map from two frames of the first cycle; the analysis then measures
+  only the steps from the time you give on.
+- **none**: the suggestion as it is. Biased; for comparison only.
+
+Tab 5 says which electrodes are measured through a mask and how.
+
 ## Figures of merit
 
 | Quantity | Definition |
@@ -182,6 +209,9 @@ area_cm2: 0.126        # electrode area, for charge density and η
 scan_rate_V_s: null    # CVs exported without a time column
 clock: auto            # auto | manual
 clock_offset_s: 0.0    # t_potentiostat = t_video + offset (manual)
+masks: {}              # electrodes measured through a mask: name → {bbox, rle, how}
+mask_bias_control: geometry   # geometry | first cycle | none
+first_cycle_end_s: null       # first cycle: steps before this time are left out
 ```
 
 Region names are free, except that tile regions must match the tile names of the reference

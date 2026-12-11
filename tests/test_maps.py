@@ -127,8 +127,11 @@ def test_bias_control_removes_selection_bias(patchy_video):
         return _cr_with(pipeline.Config(**{**base.__dict__, "masks": {"WE": spec}}))
 
     cr_pixel = measured(s["pixel_wise"])
+    cr_none = measured(maps.bias_controlled_mask(s, "none"))
     cr_geometry = measured(maps.bias_controlled_mask(s, "geometry"))
-    print(f"CR true {cr_true:.4f}, pixel-wise {cr_pixel:.4f}, geometry {cr_geometry:.4f}")
+    print(f"CR true {cr_true:.4f}, pixel-wise {cr_pixel:.4f}, cleaned {cr_none:.4f}, ", end="")
+    print(f"geometry {cr_geometry:.4f}")
+    assert cr_none > 1.05 * cr_true  # cleaning alone keeps the selection
     assert cr_pixel > 1.05 * cr_true  # pixel-wise selection inflates CR
     assert cr_geometry == pytest.approx(cr_true, rel=0.01)
 

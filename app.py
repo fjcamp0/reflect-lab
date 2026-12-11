@@ -21,7 +21,7 @@ import streamlit as st
 from PIL import Image, ImageDraw
 from streamlit_image_coordinates import streamlit_image_coordinates
 
-from reflectlab import __version__, checker, echem, merit, pipeline, plots, transfer
+from reflectlab import __version__, checker, echem, maps, merit, pipeline, plots, transfer
 
 HERE = Path(__file__).parent
 st.set_page_config(
@@ -72,7 +72,7 @@ def invalidate():
     """Drop results that no longer match the configuration."""
     ss.cal = ss.refl = ss.steps = None
     ss.preview_cal = ss.preview_checks = None
-    ss.two = None
+    ss.two = ss.dmap = None
 
 
 # Settings that only concern the electrochemical record: changing them must not throw
@@ -797,6 +797,16 @@ with tabs[4]:
         f = cal.fit
         if ss.get("read_note"):
             st.caption(ss.read_note)
+        for el, spec in cfg.masks.items():
+            st.info(
+                f"{el} is measured through a mask ({spec.get('how', '')}), not its rectangle. "
+                f"Selection-bias control: {cfg.mask_bias_control}"
+                + (
+                    f"; steps before {cfg.first_cycle_end_s:g} s are left out."
+                    if cfg.mask_bias_control == "first cycle" and cfg.first_cycle_end_s
+                    else "."
+                )
+            )
         st.markdown(
             f"**Curve: {f.model}**"
             + (f", γ = {f.gamma:.2f}" if f.a is not None else "")
@@ -1093,6 +1103,137 @@ with tabs[5]:
             "reflectlab_two_states.zip",
             on_click="ignore",
         )
+
+    # ── Per-pixel ΔOD map and suggested mask ──────────────────────────────────
+    if not missing:
+        st.divider()
+        st.subheader("Per-pixel ΔOD map")
+        st.markdown(
+            "ΔOD = log₁₀(R_A / R_B) at every pixel, each state averaged as above. Every "
+            "pixel is decoded with its own state's curve before anything is averaged. "
+            "RAW at half resolution, video and photos binned 2 × 2. It shows where and how "
+            "evenly the electrode colours, and suggests a mask for it."
+        )
+        map_key = snapshot(optical_only=True) + repr((sa, sb, int(n_avg)))
+        if st.button("Compute the ΔOD map"):
+            try:
+                with st.spinner("Decoding both states pixel by pixel…"):
+                    ss.dmap = maps.dod_map(cfg, sa, sb, int(n_avg))
+                ss.dmap_snapshot = map_key
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+                ss.dmap = None
+        dm = fresh("dmap", map_key)
+        if dm is not None:
+            c1, c2, c3 = st.columns(3)
+            ch = c1.selectbox("Channel", list(maps.CHANNELS), index=3)
+            el = c2.selectbox("Electrode", cfg.electrodes)
+            grow = c3.slider(
+                "Search window around the electrode's rectangle (× its size)",
+                0.0,
+                3.0,
+                1.0,
+                0.25,
+                help="The suggestion is looked for inside the rectangle drawn in tab 2, grown "
+                "by this much on every side. Grow it until the whole electrode fits.",
+            )
+            x, y, w, h = (v / dm.scale for v in cfg.rois[el])
+            win = np.zeros(dm.dod.shape[:2], bool)
+            gx, gy = grow * w, grow * h
+            win[int(max(0, y - gy)) : int(y + h + gy), int(max(0, x - gx)) : int(x + w + gx)] = True
+            try:
+                sug = maps.suggest_mask(dm.channel(ch), within=win)
+            except ValueError as exc:
+                sug = None
+                st.warning(f"No mask can be suggested: {exc}")
+            strategy = st.radio(
+                "Protect the figures of merit from selection bias",
+                ["geometry", "first cycle", "none"],
+                horizontal=True,
+                help="A mask built from the response and then used to measure that response "
+                "inflates CR and speeds. geometry: every pixel inside the electrode's outline "
+                "counts, whatever it did. first cycle: the mask comes from the first cycle "
+                "(choose A and B in it) and only later steps are measured. none: the "
+                "suggestion as it is.",
+            )
+            mk = maps.bias_controlled_mask(sug, strategy) if sug is not None else None
+            ys, xs = np.nonzero(win)
+            crop = (xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1)
+            a1, a2 = st.columns([3, 2])
+            fig = plots.dod_map(dm, ch, mask=mk, crop=crop)
+            png = plots.fig_png(fig)
+            a1.image(png, width="stretch")
+            for note in dict.fromkeys(dm.warnings):
+                a2.caption(note)
+            if sug is not None:
+                d = dm.channel(ch)[mk]
+                a2.markdown(
+                    f"**Suggested mask** ({strategy}): {int(mk.sum())} map pixels; "
+                    f"ΔOD {ch} inside it: median {np.nanmedian(d):.3f}, "
+                    f"5–95 % {np.nanpercentile(d, 5):.3f}–{np.nanpercentile(d, 95):.3f}, "
+                    f"CV {100 * np.nanstd(d) / abs(np.nanmean(d)):.1f} %. "
+                    f"Otsu threshold {sug['threshold']:.3f}."
+                )
+                end = None
+                if strategy == "first cycle":
+                    end = a2.number_input(
+                        "First cycle ends at / s (steps from then on are measured)",
+                        0.0,
+                        1e5,
+                        float(cfg.first_cycle_end_s or 0.0),
+                    )
+                if a2.button(f"Use this mask for {el}", type="primary"):
+                    info = cached_info(cfg.source, cfg.fps)
+                    full = maps.to_full_resolution(mk, dm.scale, (info["height"], info["width"]))
+                    cfg.masks = {
+                        **cfg.masks,
+                        el: maps.mask_to_spec(
+                            full, f"ΔOD {ch} map, {dm.labels[0]} → {dm.labels[1]}, {strategy}"
+                        ),
+                    }
+                    cfg.mask_bias_control = strategy
+                    cfg.first_cycle_end_s = end
+                    invalidate()
+                    st.rerun()
+            if el in cfg.masks:
+                a2.success(f"{el} is measured through a mask: {cfg.masks[el].get('how', '')}.")
+                if a2.button(f"Back to the rectangle for {el}"):
+                    cfg.masks = {k: v for k, v in cfg.masks.items() if k != el}
+                    invalidate()
+                    st.rerun()
+            import io
+            import zipfile
+
+            import tifffile
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for c in maps.CHANNELS:
+                    z.writestr(f"dOD_{c}.png", plots.fig_png(plots.dod_map(dm, c, mask=mk)))
+                arr = io.BytesIO()
+                np.save(arr, dm.dod)
+                z.writestr("dOD_RGBY.npy", arr.getvalue())
+                tif = io.BytesIO()
+                tifffile.imwrite(tif, np.moveaxis(dm.dod, -1, 0), photometric="minisblack")
+                z.writestr("dOD_RGBY.tif", tif.getvalue())
+                if mk is not None:
+                    mbuf = io.BytesIO()
+                    np.save(mbuf, mk)
+                    z.writestr("suggested_mask.npy", mbuf.getvalue())
+                z.writestr(
+                    "README.txt",
+                    "dOD_RGBY.npy / .tif: float32 maps, channels R, G, B, Y (last axis in .npy, "
+                    f"first in .tif); one map pixel = {dm.scale:g} × {dm.scale:g} full-resolution "
+                    f"pixels. dOD = log10(R_A / R_B), A = {dm.labels[0]} (frames "
+                    f"{dm.frames.get(dm.labels[0])}), B = {dm.labels[1]} (frames "
+                    f"{dm.frames.get(dm.labels[1])}). NaN where either state is below 1e-4.\n",
+                )
+            st.download_button(
+                "Download the ΔOD map (PNG, .npy, .tif)",
+                buf.getvalue(),
+                "reflectlab_dOD_map.zip",
+                on_click="ignore",
+            )
 
 # ─── Manual ───────────────────────────────────────────────────────────────────
 

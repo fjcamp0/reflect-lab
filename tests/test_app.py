@@ -128,3 +128,25 @@ def test_08_frame_rate_does_not_leak_into_a_new_source(synthetic_video):  # noqa
     at.tabs[0].text_input[0].set_value(str(synthetic_video)).run()
     assert not at.exception, at.exception
     assert at.session_state["cfg"].fps is None
+
+
+def test_dod_map_and_mask_in_the_app(synthetic_video):  # noqa: F811
+    at = AppTest.from_file(APP, default_timeout=180)
+    at.session_state["cfg"] = _cfg(synthetic_video)
+    at.run()
+    tab = at.tabs[5]
+    tab.number_input[0].set_value(50)
+    tab.number_input[1].set_value(110)
+    at.run()
+    next(b for b in at.button if b.label == "Compute the ΔOD map").click().run()
+    assert not at.exception, at.exception
+    assert at.session_state["dmap"] is not None
+    assert any(b.label.startswith("Download the ΔOD map") for b in at.get("download_button"))
+    next(b for b in at.button if b.label == "Use this mask for WE").click().run()
+    assert not at.exception, at.exception
+    cfg = at.session_state["cfg"]
+    assert "WE" in cfg.masks and cfg.mask_bias_control == "geometry"
+    run = next(b for b in at.button if b.label == "Run the analysis")
+    run.click().run()
+    assert not at.exception, at.exception
+    assert any("measured through a mask" in i.value for i in at.info)

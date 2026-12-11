@@ -136,3 +136,31 @@ def cv(cvt, electrodes):
     axs[1].legend(fontsize=7)
     fig.tight_layout()
     return fig
+
+
+def dod_map(m, channel: str = "Y", mask=None, crop=None, title: str | None = None):
+    """A ΔOD map with its colour bar; an optional mask drawn as an outline.
+
+    Diverging colours centred on ΔOD = 0 (no change white), symmetric limits at the 99.5th
+    percentile of |ΔOD|, so a darkening and a lightening of the same size look alike.
+    `crop` = (x, y, w, h) in map pixels restricts the view.
+    """
+    d = m.channel(channel)
+    if crop is not None:
+        x, y, w, h = crop
+        d = d[y : y + h, x : x + w]
+        mask = mask[y : y + h, x : x + w] if mask is not None else None
+    lim = float(np.nanpercentile(np.abs(d), 99.5)) or 1.0
+    h, w = d.shape
+    fig, ax = plt.subplots(figsize=(4.2, 4.2 * h / w + 0.4) if w >= h else (3.4, 3.4 * h / w))
+    im = ax.imshow(d, cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
+    if mask is not None and mask.any():
+        ax.contour(mask.astype(float), levels=[0.5], colors="black", linewidths=0.8)
+    cb = fig.colorbar(im, ax=ax, shrink=0.85)
+    cb.set_label(f"ΔOD, {channel}")
+    a, b = m.labels
+    ax.set_title(title or f"{a} → {b}", fontsize=9)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.tight_layout()
+    return fig
