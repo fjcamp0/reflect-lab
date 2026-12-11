@@ -225,8 +225,9 @@ Gamma correction with a LEGO luminance checker*, Electrochimica Acta 525 (2025) 
 https://doi.org/10.1016/j.electacta.2025.146062
 
 Its original code, by Tecnalia Research & Innovation, is
-https://github.com/pgalantec/electrochromic_characterization (MIT License). reflect-lab
-re-implements and extends the method: least-squares and interpolated curves, measured tile
+https://github.com/pgalantec/electrochromic_characterization (MIT License). reflect-lab is
+based on both, written anew with that code in view (its licence notice is in
+`THIRD_PARTY_NOTICES.md`), and extends the method: least-squares and interpolated curves, measured tile
 references, per-frame gains, check tiles, coupling to electrochemistry, two-state comparison.
 Please cite the article when you use it.
 
