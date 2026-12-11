@@ -118,3 +118,17 @@ def test_check_tiles_flag_position_dependent_response(synthetic_video):
         assert not honest.flag.any()
         assert np.allclose(boosted.deviation_pct, 25, atol=3), (model, boosted)
         assert boosted.flag.all()
+
+
+def test_parallel_extraction_matches_sequential(synthetic_video, monkeypatch):
+    from reflectlab import video
+
+    monkeypatch.setattr(video, "MIN_SEGMENT", 40)  # several segments, so stitching runs
+    rois = {**PATCHES, "WE": WE}
+    for stride in (1, 4):
+        src = video.EncodedVideo(synthetic_video, stride=stride)
+        seq = video.extract(src, rois, workers=1)
+        par = video.extract(src, rois, workers=3)
+        assert len(par) == len(seq) == len(range(0, N, stride))
+        assert np.allclose(par.drop(columns="t_s"), seq.drop(columns="t_s"))
+        assert np.allclose(par.t_s, seq.t_s)

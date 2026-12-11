@@ -536,8 +536,8 @@ with tabs[4]:
             bar = st.progress(0.0, text="Reading frames…")
 
             def tick(k, n=n, bar=bar):
-                if k % 10 == 0 or k == n - 1:
-                    bar.progress(min(1.0, (k + 1) / n), text=f"Reading frames… {k + 1}/{n}")
+                # Called once per block of frames, from the worker processes' results.
+                bar.progress(min(1.0, (k + 1) / n), text=f"Reading frames… {k + 1}/{n}")
 
             ss.stats = pipeline.extract_stats(cfg, progress=tick)
             ss.stats_key = stats_key()

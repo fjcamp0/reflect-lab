@@ -25,6 +25,7 @@ Outputs: frames; pandas DataFrames of statistics.
 from __future__ import annotations
 
 import io
+import os
 import re
 import zipfile
 from collections.abc import Iterator
@@ -247,18 +248,8 @@ def frame_stats(frame: np.ndarray, masks: dict[str, np.ndarray], sat: float) -> 
     return out
 
 
-def extract(
-    source,
-    rois: dict[str, ROI | np.ndarray],
-    max_frames: int | None = None,
-    progress=None,
-):
-    """Per-frame statistics of every ROI as a DataFrame (one row per frame kept).
-
-    rois: name → (x, y, w, h) in full-resolution viewer pixels, or a boolean mask of
-    the full-resolution frame. RawSequence frames are half resolution; ROIs and masks
-    are scaled to them. progress(k) is called after each frame, if given.
-    """
+def _extract_masks(source, rois, max_frames=None, progress=None):
+    """Slow path for arbitrary boolean masks: whole frames, one at a time."""
     raw = isinstance(source, RawSequence)
     sat = 0.999 if raw else 254.5
     masks = None
@@ -278,3 +269,224 @@ def extract(
         if max_frames and k + 1 >= max_frames:
             break
     return pd.DataFrame(rows)
+
+
+# ─── Fast extraction: rectangles only, cropped, in parallel ──────────────────
+#
+# Profiled on a 1088 × 1920 HEVC video and 1080 × 1920 DNG frames (Dec 2026): decoding
+# took 30 ms/frame (HEVC) and 77 ms/frame (DNG unpacking) on one core, and the old path
+# added 20 ms (video) and 86 ms (RAW) converting whole frames that the ROIs barely use.
+# Here only the ROI crops are touched (RAW straight from the Bayer mosaic), and frames are
+# shared among processes: DNG frames are independent; a video is cut into segments, each
+# opened at its first frame (OpenCV's seek was checked frame-exact on these HEVC files).
+
+
+def default_workers() -> int:
+    """Processes for frame reading: all cores but two, at most 12."""
+    return max(1, min((os.cpu_count() or 2) - 2, 12))
+
+
+def _encoded_crop_stats(bgr: np.ndarray, rois: dict[str, ROI]) -> dict:
+    """Channel means (codes 0-255) and saturated fraction of each ROI of a BGR frame."""
+    out = {}
+    for name, (x, y, w, h) in rois.items():
+        c = bgr[y : y + h, x : x + w]
+        m = c.reshape(-1, 3).mean(axis=0)
+        out[f"{name}_R"], out[f"{name}_G"], out[f"{name}_B"] = float(m[2]), float(m[1]), float(m[0])
+        out[f"{name}_sat"] = float(np.mean((c >= 255).any(axis=2)))
+    return out
+
+
+def _raw_crop_stats(raw, rois: dict[str, ROI]) -> dict:
+    """Linear R, G, B means of each ROI straight from the Bayer mosaic.
+
+    Same numbers as averaging raw_to_half_rgb over the ROI: each viewer ROI is mapped to
+    sensor coordinates (images.viewer_roi_to_bayer), snapped to whole 2 × 2 cells, black-
+    subtracted and divided by (white − black); G is the mean of both green sites. The
+    saturated fraction counts cells with any site at 99.9 % of full scale.
+    """
+    from reflectlab import images
+
+    bayer = raw.raw_image_visible
+    colors = raw.raw_colors_visible
+    desc = raw.color_desc.decode("ascii") if raw.color_desc else "RGBG"
+    black = np.asarray(raw.black_level_per_channel, dtype=np.float32)
+    white = float(raw.white_level)
+    flip = int(raw.sizes.flip)
+    H, W = bayer.shape
+    letter = np.array([{"R": 0, "G": 1, "B": 2}[desc[i]] for i in range(4)])
+    out = {}
+    for name, roi in rois.items():
+        bx, by, bw, bh = images.viewer_roi_to_bayer(tuple(roi), flip, (H, W))
+        x0, y0 = max(0, (bx // 2) * 2), max(0, (by // 2) * 2)
+        x1, y1 = min(W, ((bx + bw + 1) // 2) * 2), min(H, ((by + bh + 1) // 2) * 2)
+        b = bayer[y0:y1, x0:x1].astype(np.float32)
+        cidx = colors[y0:y1, x0:x1]
+        lin = (b - black[cidx]) / (white - black[cidx])
+        ch = letter[cidx]
+        for k, c in enumerate("RGB"):
+            out[f"{name}_{c}"] = float(lin[ch == k].mean())
+        h2, w2 = lin.shape[0] // 2, lin.shape[1] // 2
+        cells = lin[: 2 * h2, : 2 * w2].reshape(h2, 2, w2, 2).max(axis=(1, 3))
+        out[f"{name}_sat"] = float(np.mean(cells >= 0.999))
+    return out
+
+
+def _raw_task(path: str, names: list[str], numbers: list[int], fps: float, rois) -> list[dict]:
+    """Worker: statistics of a batch of DNG frames (folder or zip)."""
+    import rawpy
+
+    p = Path(path)
+    z = zipfile.ZipFile(p) if p.suffix.lower() == ".zip" else None
+    rows = []
+    try:
+        for n, k in zip(names, numbers, strict=True):
+            src = io.BytesIO(z.read(n)) if z else str(p / n)
+            with rawpy.imread(src) as raw:
+                rows.append({"t_s": k / fps, **_raw_crop_stats(raw, rois)})
+    finally:
+        if z:
+            z.close()
+    return rows
+
+
+def _video_task(path: str, start: int, stop: int | None, rois) -> list[dict]:
+    """Worker: statistics of every video frame from `start` (as OpenCV seeks to it) to
+    `stop` (None = to the end). Rows carry the nominal frame index in '_k'; the caller
+    corrects it, because OpenCV's seek can land a frame off (see extract)."""
+    import cv2
+
+    cv2.setNumThreads(1)
+    cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
+    if start:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    rows, k = [], start
+    try:
+        while stop is None or k < stop:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            rows.append({"_k": k, **_encoded_crop_stats(bgr, rois)})
+            k += 1
+    finally:
+        cap.release()
+    return rows
+
+
+# Frames each video segment reads before its own start, to find where the seek landed.
+SEEK_OVERLAP = 20
+# Shortest video segment given to one process: each segment first decodes back to a keyframe.
+MIN_SEGMENT = 300
+SEEK_SEARCH = 4
+
+
+def _stitch(segments: list[tuple[int, list[dict]]]) -> list[dict]:
+    """Join video segments, correcting each one's frame indices on its overlap.
+
+    OpenCV seeks by timestamp: in a MotionCam HEVC file with repeated timestamps it
+    landed one frame late from frame 650 on (Dec 2026, video 019), in another file it was
+    exact. Each segment after the first starts SEEK_OVERLAP frames early; those frames
+    are matched against the previous segment (already corrected, the first one starts at
+    0 and needs no seek) over shifts of ±SEEK_SEARCH, and the best shift is applied.
+    """
+    segments = sorted(segments, key=lambda s: s[0])
+    out = list(segments[0][1])
+    for start, rows in segments[1:]:
+        if not rows:
+            continue
+        cols = [c for c in rows[0] if c != "_k" and not c.endswith("_sat")]
+        prev = {r["_k"]: np.array([r[c] for c in cols]) for r in out[-3 * SEEK_OVERLAP :]}
+        head = [r for r in rows if r["_k"] < start]
+        best, best_err = 0, np.inf
+        for sh in range(-SEEK_SEARCH, SEEK_SEARCH + 1):
+            d = [
+                np.abs(np.array([r[c] for c in cols]) - prev[r["_k"] + sh]).mean()
+                for r in head
+                if r["_k"] + sh in prev
+            ]
+            if len(d) >= SEEK_OVERLAP // 2 and np.mean(d) < best_err:
+                best, best_err = sh, float(np.mean(d))
+        last = out[-1]["_k"] if out else -1
+        for r in rows:
+            k = r["_k"] + best
+            if k > last:
+                out.append({**r, "_k": k})
+    return out
+
+
+def extract(
+    source,
+    rois: dict[str, ROI | np.ndarray],
+    max_frames: int | None = None,
+    progress=None,
+    workers: int | None = None,
+):
+    """Per-frame statistics of every ROI as a DataFrame (one row per frame kept).
+
+    rois: name → (x, y, w, h) in full-resolution viewer pixels (fast, parallel path), or
+    boolean masks of the full-resolution frame (slow path). Encoded video gives codes
+    0-255; RAW gives linear values with 1 = sensor saturation. progress(k) is called as
+    work completes, with k the number of frames done minus one. workers = 1 runs
+    everything in this process.
+    """
+    if any(isinstance(r, np.ndarray) for r in rois.values()):
+        return _extract_masks(source, rois, max_frames, progress)
+    rects = {k: tuple(int(v) for v in r) for k, r in rois.items()}
+    workers = workers or default_workers()
+    path = str(source.path)
+    if isinstance(source, RawSequence):
+        pairs = list(zip(source._names(), source.frame_numbers(), strict=True))[:: source.stride]
+        if max_frames:
+            pairs = pairs[:max_frames]
+        size = max(8, min(48, len(pairs) // (4 * workers) or 8))
+        tasks = [
+            (_raw_task, (path, [n for n, _ in c], [k for _, k in c], source.fps, rects), len(c))
+            for c in (pairs[i : i + size] for i in range(0, len(pairs), size))
+        ]
+    else:
+        stride = source.stride
+        n = source.info()["frames"]
+        stop = min(n, max_frames * stride) if max_frames else n
+        # Segments of at least 300 frames: each one first decodes back to a keyframe.
+        n_seg = max(1, min(4 * workers, stop // MIN_SEGMENT))
+        edges = np.linspace(0, stop, n_seg + 1).astype(int)
+        tasks = []
+        for i in range(n_seg):
+            a, b = int(edges[i]), int(edges[i + 1])
+            # The container's frame count can be short: the last segment reads to the end.
+            last = None if (i == n_seg - 1 and not max_frames) else b
+            begin = max(0, a - SEEK_OVERLAP) if i else 0
+            # Every frame is read (decoding dominates); the stride is applied afterwards.
+            tasks.append((_video_task, (path, begin, last, rects), len(range(a, b, stride)), a))
+    results, done = [], 0
+    if workers == 1 or len(tasks) == 1:
+        for task in tasks:
+            fn, args, n_frames = task[:3]
+            results.append((task[3] if len(task) > 3 else 0, fn(*args)))
+            done += n_frames
+            if progress is not None:
+                progress(done - 1)
+    else:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+            futs = {pool.submit(t[0], *t[1]): t for t in tasks}
+            for f in as_completed(futs):
+                t = futs[f]
+                results.append((t[3] if len(t) > 3 else 0, f.result()))
+                done += t[2]
+                if progress is not None:
+                    progress(done - 1)
+    if isinstance(source, RawSequence):
+        rows = [r for _, rs in results for r in rs]
+    else:
+        fps = source.info()["fps"] or 30.0
+        rows = [
+            {"t_s": r["_k"] / fps, **{k: v for k, v in r.items() if k != "_k"}}
+            for r in _stitch(results)
+            if r["_k"] % source.stride == 0
+        ]
+    df = pd.DataFrame(rows).sort_values("t_s").reset_index(drop=True)
+    if max_frames:
+        df = df.iloc[:max_frames]
+    return df
