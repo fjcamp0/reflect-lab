@@ -184,6 +184,19 @@ def _as_2d(encoded, reference):
         ref = np.repeat(ref[:, None], V.shape[1], axis=1)
     if ref.shape != V.shape:
         raise ValueError(f"references {ref.shape} do not match measurements {V.shape}")
+    if V.shape[0] < 2:
+        raise ValueError(f"{V.shape[0]} calibration patch(es): at least two are needed")
+    bad = ~np.isfinite(V) | ~np.isfinite(ref)
+    if np.any(bad):
+        rows = sorted({int(i) for i in np.argwhere(bad)[:, 0]})
+        raise ValueError(f"calibration patch(es) {rows} are not finite (NaN or infinite)")
+    for name, a in (("references", ref), ("measured values", V)):
+        flat = [j for j in range(a.shape[1]) if np.ptp(a[:, j]) <= 0]
+        if flat:
+            raise ValueError(
+                f"calibration {name} are the same for every patch in channel(s) {flat}: "
+                "the curve cannot be determined"
+            )
     if np.any((V < 0) | (V > 1)):
         raise ValueError("encoded values must be normalised to [0, 1]")
     return V, ref

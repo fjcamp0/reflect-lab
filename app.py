@@ -327,11 +327,15 @@ with tabs[1]:
                 k = scale * img.shape[1] / val["width"]  # displayed px → full-resolution px
                 x0, x1 = sorted((val["x1"], val["x2"]))
                 y0, y1 = sorted((val["y1"], val["y2"]))
+                # Keep the rectangle inside the image: extraction rejects any ROI that
+                # does not fit, and rounding at an edge could overshoot by a pixel.
+                full_w, full_h = round(scale * img.shape[1]), round(scale * img.shape[0])
+                x, y = min(round(x0 * k), full_w - 2), min(round(y0 * k), full_h - 2)
                 cfg.rois[target] = [
-                    round(x0 * k),
-                    round(y0 * k),
-                    max(2, round((x1 - x0) * k)),
-                    max(2, round((y1 - y0) * k)),
+                    max(0, x),
+                    max(0, y),
+                    min(max(2, round((x1 - x0) * k)), full_w - max(0, x)),
+                    min(max(2, round((y1 - y0) * k)), full_h - max(0, y)),
                 ]
                 invalidate()
                 st.rerun()

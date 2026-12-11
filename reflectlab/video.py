@@ -9,9 +9,16 @@ Two kinds of source, one interface (iterate → (time_s, frame)):
 - RawSequence: a DNG sequence (folder or zip), as MotionCam and similar apps record
   "RAW video". Each frame becomes a linear half-resolution RGB image straight from
   the Bayer mosaic — R, mean of the two G, B, black-subtracted, no demosaicing, no
-  white balance, no colour matrix — rotated to the orientation a viewer shows. Half
-  resolution keeps every value a sensor measurement and lets the frame be compared
-  pixel for pixel with the encoded video after a 2 × 2 binning.
+  white balance, no colour matrix — oriented as a viewer shows it (any of LibRaw's
+  eight flip values, images.orient). Half resolution keeps every value a sensor
+  measurement and lets the frame be compared pixel for pixel with the encoded video
+  after a 2 × 2 binning.
+
+RAW regions follow one convention on every path: the viewer image is the sensor's
+whole 2 × 2 cells, oriented; a viewer ROI [x, x + w) × [y, y + h) is mapped to the
+sensor exactly and then takes every cell it touches (its end points rounded outwards
+to cell boundaries). Saturation is decided per Bayer site, against that site's own
+white level, before the two greens are merged.
 
 Nothing keeps frames in memory: statistics are computed as frames go by. (The 2025
 Tecnalia code stored a float copy of every frame, about 8 GB for a 1000-frame 1080p
@@ -35,6 +42,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from reflectlab import images
 
 ROI = tuple[int, int, int, int]
 
@@ -113,41 +122,80 @@ class EncodedVideo:
 # ─── RAW sequence ─────────────────────────────────────────────────────────────
 
 
+# A Bayer site at this fraction of its (white − black) range counts as saturated.
+RAW_SAT = 0.999
+
+
 def _rotate_to_viewer(a: np.ndarray, flip: int) -> np.ndarray:
-    """Rotate a sensor-oriented array as LibRaw's flip value says a viewer shows it."""
-    if flip == 3:
-        return a[::-1, ::-1]
-    if flip == 5:  # 90° CCW
-        return np.rot90(a, 1)
-    if flip == 6:  # 90° CW
-        return np.rot90(a, -1)
-    return a
+    """Orient a sensor-oriented array as LibRaw's flip value says a viewer shows it."""
+    return images.orient(a, flip)
 
 
-def raw_to_half_rgb(raw) -> np.ndarray:
+def _raw_sites(raw):
+    """(linear value of every site, channel 0/1/2 of every site) on the whole-cell area.
+
+    Black-subtracted and divided by (white − black) of the site's own colour index, so
+    1.0 is that site's saturation (images.raw_levels).
+    """
+    bayer = raw.raw_image_visible
+    h, w = images.cell_area(bayer.shape)
+    colors = raw.raw_colors_visible[:h, :w]
+    black, white = images.raw_levels(raw)
+    black, white = black.astype(np.float32), white.astype(np.float32)
+    lin = (bayer[:h, :w].astype(np.float32) - black[colors]) / (white[colors] - black[colors])
+    return lin, _channel_of(raw)[colors]
+
+
+def _channel_of(raw) -> np.ndarray:
+    """Channel (0 R, 1 G, 2 B) of each of the four Bayer colour indices."""
+    desc = raw.color_desc.decode("ascii") if raw.color_desc else "RGBG"
+    return np.array([{"R": 0, "G": 1, "B": 2}[desc[i]] for i in range(4)])
+
+
+def _cell_max(a: np.ndarray) -> np.ndarray:
+    """Maximum of every 2 × 2 cell of an even-sized array."""
+    h2, w2 = a.shape[0] // 2, a.shape[1] // 2
+    return a.reshape(h2, 2, w2, 2).max(axis=(1, 3))
+
+
+def raw_to_half_rgb(raw, saturation: bool = False):
     """Linear half-resolution RGB (float, sensor units / white level) from a rawpy object.
 
     Each 2 × 2 Bayer cell gives one pixel: its R, the mean of its two G, its B,
     black-subtracted and divided by (white − black), so 1.0 is sensor saturation.
+    With saturation=True, also returns a boolean image of the cells with any site at
+    RAW_SAT or above (checked per site, before the greens are merged).
     """
-    bayer = raw.raw_image_visible.astype(np.float32)
-    colors = raw.raw_colors_visible
-    desc = raw.color_desc.decode("ascii") if raw.color_desc else "RGBG"
-    black = np.asarray(raw.black_level_per_channel, dtype=np.float32)
-    white = float(raw.white_level)
-    h, w = (bayer.shape[0] // 2) * 2, (bayer.shape[1] // 2) * 2
-    bayer, colors = bayer[:h, :w], colors[:h, :w]
-    lin = (bayer - black[colors]) / (white - black[colors])
+    lin, ch = _raw_sites(raw)
+    h, w = lin.shape
     out = np.zeros((h // 2, w // 2, 3), dtype=np.float32)
     count = np.zeros((h // 2, w // 2, 3), dtype=np.float32)
     for dy in (0, 1):
         for dx in (0, 1):
             # The colour of a Bayer position is the same in every 2 × 2 cell.
-            ch = {"R": 0, "G": 1, "B": 2}[desc[int(colors[dy, dx])]]
-            out[:, :, ch] += lin[dy::2, dx::2]
-            count[:, :, ch] += 1
+            c = int(ch[dy, dx])
+            out[:, :, c] += lin[dy::2, dx::2]
+            count[:, :, c] += 1
     out /= np.maximum(count, 1)
-    return np.ascontiguousarray(_rotate_to_viewer(out, int(raw.sizes.flip)))
+    flip = int(raw.sizes.flip)
+    rgb = np.ascontiguousarray(images.orient(out, flip))
+    if not saturation:
+        return rgb
+    sat = np.ascontiguousarray(images.orient(_cell_max(lin) >= RAW_SAT, flip))
+    return rgb, sat
+
+
+def raw_cells(raw, roi: ROI, name: str = "ROI") -> tuple[int, int, int, int]:
+    """Sensor bounds (y0, y1, x0, x1) of the whole cells a viewer ROI touches.
+
+    Raises ValueError, naming the region, unless the ROI lies inside the viewer image.
+    """
+    area = images.cell_area(raw.raw_image_visible.shape)
+    flip = int(raw.sizes.flip)
+    rows, cols = images.viewer_shape(area, flip)
+    images.check_roi(tuple(roi), (cols, rows), f"region '{name}'")
+    bx, by, bw, bh = images.viewer_roi_to_bayer(tuple(int(v) for v in roi), flip, area)
+    return (by // 2) * 2, -(-(by + bh) // 2) * 2, (bx // 2) * 2, -(-(bx + bw) // 2) * 2
 
 
 _FRAME_NO = re.compile(r"frame-(\d+)\.dng$", re.IGNORECASE)
@@ -204,6 +252,11 @@ class RawSequence:
 
     def __iter__(self) -> Iterator[tuple[float, np.ndarray]]:
         """(time in s from the frame number and fps, half-resolution linear RGB)."""
+        for t, rgb, _ in self.frames():
+            yield t, rgb
+
+    def frames(self) -> Iterator[tuple[float, np.ndarray, np.ndarray]]:
+        """(time in s, half-resolution linear RGB, saturated-cell mask) of every frame kept."""
         import rawpy
 
         names = self._names()
@@ -214,7 +267,8 @@ class RawSequence:
             for n, k in list(zip(names, numbers, strict=True))[:: self.stride]:
                 src = io.BytesIO(z.read(n)) if z else str(p / n)
                 with rawpy.imread(src) as raw:
-                    yield k / self.fps, raw_to_half_rgb(raw)
+                    rgb, sat = raw_to_half_rgb(raw, saturation=True)
+                yield k / self.fps, rgb, sat
         finally:
             if z:
                 z.close()
@@ -235,44 +289,71 @@ def bin2(a: np.ndarray) -> np.ndarray:
 
 
 def roi_mask(shape: tuple[int, int], roi: ROI, scale: float = 1.0) -> np.ndarray:
-    """Boolean mask of an (x, y, w, h) ROI given in full-resolution viewer pixels."""
-    x, y, w, h = (int(round(v * scale)) for v in roi)
+    """Boolean mask of an (x, y, w, h) ROI given in full-resolution viewer pixels.
+
+    At scale 0.5 (half-resolution RAW) the mask takes every cell the ROI touches: its
+    end points are rounded outwards, as raw_cells does on the sensor.
+    """
+    x, y, w, h = roi
+    x0, y0 = int(np.floor(x * scale)), int(np.floor(y * scale))
+    x1, y1 = int(np.ceil((x + w) * scale)), int(np.ceil((y + h) * scale))
     m = np.zeros(shape, dtype=bool)
-    m[y : y + h, x : x + w] = True
+    m[y0:y1, x0:x1] = True
     return m
 
 
-def frame_stats(frame: np.ndarray, masks: dict[str, np.ndarray], sat: float) -> dict:
+def frame_stats(
+    frame: np.ndarray, masks: dict[str, np.ndarray], sat: float, saturated=None
+) -> dict:
     """Mean of each channel inside each mask, and the fraction of saturated pixels.
 
     Every pixel of the mask counts, dark ones included: the 2025 code averaged only
-    non-zero pixels, which drops genuinely black pixels of the electrode.
+    non-zero pixels, which drops genuinely black pixels of the electrode. `saturated`
+    (a boolean image) replaces the `sat` threshold when given: RAW frames pass the
+    per-site saturation of their cells, which the merged greens would hide.
     """
     out = {}
     for name, m in masks.items():
         px = frame[m]
         for k, ch in enumerate("RGB"):
             out[f"{name}_{ch}"] = float(px[:, k].mean())
-        out[f"{name}_sat"] = float(np.mean(np.any(px >= sat, axis=1)))
+        hit = saturated[m] if saturated is not None else np.any(px >= sat, axis=1)
+        out[f"{name}_sat"] = float(np.mean(hit))
     return out
+
+
+def _check_mask(mask: np.ndarray, shape: tuple[int, int], name: str) -> None:
+    """Raise ValueError unless a boolean ROI mask has the frame's shape and selects pixels."""
+    if mask.shape != tuple(shape):
+        raise ValueError(
+            f"region '{name}': mask of shape {mask.shape} does not match the frame "
+            f"({shape[1]} × {shape[0]} px)"
+        )
+    if not np.any(mask):
+        raise ValueError(f"region '{name}': the mask selects no pixel")
 
 
 def _extract_masks(source, rois, max_frames=None, progress=None):
     """Slow path for arbitrary boolean masks: whole frames, one at a time."""
     raw = isinstance(source, RawSequence)
-    sat = 0.999 if raw else 254.5
+    sat = RAW_SAT if raw else 254.5
+    frames = source.frames() if raw else ((t, f, None) for t, f in source)
     masks = None
     rows = []
-    for k, (t, frame) in enumerate(source):
+    for k, (t, frame, saturated) in enumerate(frames):
         if masks is None:
             scale = 0.5 if raw else 1.0
+            full = (round(frame.shape[0] / scale), round(frame.shape[1] / scale))
             masks = {}
             for name, r in rois.items():
                 if isinstance(r, np.ndarray):
-                    masks[name] = bin2(r.astype(np.float32)) > 0.5 if raw else r.astype(bool)
+                    _check_mask(r, full, name)
+                    # RAW: every cell the mask touches, as for rectangles.
+                    masks[name] = bin2(r.astype(np.float32)) > 0 if raw else r.astype(bool)
                 else:
-                    masks[name] = roi_mask(frame.shape[:2], r, scale)
-        rows.append({"t_s": t, **frame_stats(frame, masks, sat)})
+                    images.check_roi(tuple(r), (full[1], full[0]), f"region '{name}'")
+                    masks[name] = roi_mask(frame.shape[:2], tuple(int(v) for v in r), scale)
+        rows.append({"t_s": t, **frame_stats(frame, masks, sat, saturated)})
         if progress is not None:
             progress(k)
         if max_frames and k + 1 >= max_frames:
@@ -299,6 +380,8 @@ def _encoded_crop_stats(bgr: np.ndarray, rois: dict[str, ROI]) -> dict:
     """Channel means (codes 0-255) and saturated fraction of each ROI of a BGR frame."""
     out = {}
     for name, (x, y, w, h) in rois.items():
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > bgr.shape[1] or y + h > bgr.shape[0]:
+            images.check_roi((x, y, w, h), (bgr.shape[1], bgr.shape[0]), f"region '{name}'")
         c = bgr[y : y + h, x : x + w]
         m = c.reshape(-1, 3).mean(axis=0)
         out[f"{name}_R"], out[f"{name}_G"], out[f"{name}_B"] = float(m[2]), float(m[1]), float(m[0])
@@ -310,34 +393,23 @@ def _raw_crop_stats(raw, rois: dict[str, ROI]) -> dict:
     """Linear R, G, B means of each ROI straight from the Bayer mosaic.
 
     Same numbers as averaging raw_to_half_rgb over the ROI: each viewer ROI is mapped to
-    sensor coordinates (images.viewer_roi_to_bayer), snapped to whole 2 × 2 cells, black-
-    subtracted and divided by (white − black); G is the mean of both green sites. The
-    saturated fraction counts cells with any site at 99.9 % of full scale.
+    the sensor cells it touches (raw_cells), black-subtracted and divided by each site's
+    (white − black); G is the mean of both green sites. The saturated fraction counts
+    cells with any site at RAW_SAT of its own full scale.
     """
-    from reflectlab import images
-
     bayer = raw.raw_image_visible
     colors = raw.raw_colors_visible
-    desc = raw.color_desc.decode("ascii") if raw.color_desc else "RGBG"
-    black = np.asarray(raw.black_level_per_channel, dtype=np.float32)
-    white = float(raw.white_level)
-    flip = int(raw.sizes.flip)
-    H, W = bayer.shape
-    letter = np.array([{"R": 0, "G": 1, "B": 2}[desc[i]] for i in range(4)])
+    black, white = (v.astype(np.float32) for v in images.raw_levels(raw))
+    letter = _channel_of(raw)
     out = {}
     for name, roi in rois.items():
-        bx, by, bw, bh = images.viewer_roi_to_bayer(tuple(roi), flip, (H, W))
-        x0, y0 = max(0, (bx // 2) * 2), max(0, (by // 2) * 2)
-        x1, y1 = min(W, ((bx + bw + 1) // 2) * 2), min(H, ((by + bh + 1) // 2) * 2)
-        b = bayer[y0:y1, x0:x1].astype(np.float32)
+        y0, y1, x0, x1 = raw_cells(raw, roi, name)
         cidx = colors[y0:y1, x0:x1]
-        lin = (b - black[cidx]) / (white - black[cidx])
+        lin = (bayer[y0:y1, x0:x1].astype(np.float32) - black[cidx]) / (white[cidx] - black[cidx])
         ch = letter[cidx]
         for k, c in enumerate("RGB"):
             out[f"{name}_{c}"] = float(lin[ch == k].mean())
-        h2, w2 = lin.shape[0] // 2, lin.shape[1] // 2
-        cells = lin[: 2 * h2, : 2 * w2].reshape(h2, 2, w2, 2).max(axis=(1, 3))
-        out[f"{name}_sat"] = float(np.mean(cells >= 0.999))
+        out[f"{name}_sat"] = float(np.mean(_cell_max(lin) >= RAW_SAT))
     return out
 
 
@@ -389,6 +461,49 @@ MIN_SEGMENT = 300
 # Jobs with this many frames or fewer are read in this process.
 SEQUENTIAL_BELOW = 120
 SEEK_SEARCH = 4
+# Below this mean |difference| two overlaps count as identical (codes 0-255).
+SEEK_EXACT = 1e-6
+# The best shift must beat every other by this factor, or the alignment is ambiguous.
+SEEK_MARGIN = 2.0
+
+
+class SeekAmbiguous(RuntimeError):
+    """A segment's overlap does not establish where its seek landed."""
+
+
+def _seek_shift(prev: dict, head: list[dict], cols: list[str]) -> int:
+    """The shift that aligns a segment's overlap rows `head` with the previous rows.
+
+    Only an unambiguous match is accepted: the best shift's mean difference must be
+    below every other shift's by SEEK_MARGIN (or exactly zero when it is the only shift
+    with enough overlap). Identical overlaps (a static scene, constant statistics) match
+    every shift equally and raise SeekAmbiguous instead of picking one. Shifts are
+    tried from zero outwards, so an exact tie never moves frames.
+    """
+    errs = {}
+    for sh in sorted(range(-SEEK_SEARCH, SEEK_SEARCH + 1), key=lambda v: (abs(v), v)):
+        d = [
+            np.abs(np.array([r[c] for c in cols]) - prev[r["_k"] + sh]).mean()
+            for r in head
+            if r["_k"] + sh in prev
+        ]
+        if len(d) >= SEEK_OVERLAP // 2:
+            errs[sh] = float(np.mean(d))
+    if not errs:
+        raise SeekAmbiguous("the overlap with the previous segment is too short")
+    best = min(errs, key=lambda v: errs[v])  # first minimum: zero wins exact ties
+    others = [e for v, e in errs.items() if v != best]
+    if not np.isfinite(errs[best]):
+        raise SeekAmbiguous("the overlap statistics are not finite")
+    if others:
+        if min(others) <= SEEK_MARGIN * errs[best] + SEEK_EXACT:
+            raise SeekAmbiguous(
+                f"shift {best:+d} matches with mean difference {errs[best]:.3g}, another "
+                f"shift with {min(others):.3g}"
+            )
+    elif errs[best] > SEEK_EXACT:
+        raise SeekAmbiguous("a single candidate shift that does not match exactly")
+    return best
 
 
 def _stitch(segments: list[tuple[int, list[dict]]]) -> list[dict]:
@@ -398,7 +513,9 @@ def _stitch(segments: list[tuple[int, list[dict]]]) -> list[dict]:
     landed one frame late from frame 650 on (Dec 2026, video 019), in another file it was
     exact. Each segment after the first starts SEEK_OVERLAP frames early; those frames
     are matched against the previous segment (already corrected, the first one starts at
-    0 and needs no seek) over shifts of ±SEEK_SEARCH, and the best shift is applied.
+    0 and needs no seek) over shifts of ±SEEK_SEARCH, and the shift is applied only when
+    the match is unambiguous (_seek_shift). Otherwise SeekAmbiguous is raised, and
+    extract reads the video again in one continuous pass.
     """
     segments = sorted(segments, key=lambda s: s[0])
     out = list(segments[0][1])
@@ -408,21 +525,30 @@ def _stitch(segments: list[tuple[int, list[dict]]]) -> list[dict]:
         cols = [c for c in rows[0] if c != "_k" and not c.endswith("_sat")]
         prev = {r["_k"]: np.array([r[c] for c in cols]) for r in out[-3 * SEEK_OVERLAP :]}
         head = [r for r in rows if r["_k"] < start]
-        best, best_err = 0, np.inf
-        for sh in range(-SEEK_SEARCH, SEEK_SEARCH + 1):
-            d = [
-                np.abs(np.array([r[c] for c in cols]) - prev[r["_k"] + sh]).mean()
-                for r in head
-                if r["_k"] + sh in prev
-            ]
-            if len(d) >= SEEK_OVERLAP // 2 and np.mean(d) < best_err:
-                best, best_err = sh, float(np.mean(d))
+        best = _seek_shift(prev, head, cols)
         last = out[-1]["_k"] if out else -1
         for r in rows:
             k = r["_k"] + best
             if k > last:
                 out.append({**r, "_k": k})
     return out
+
+
+def _check_rects(source, rects: dict[str, ROI]) -> None:
+    """Raise ValueError, naming the region, for a ROI outside the source's viewer image."""
+    if isinstance(source, RawSequence):
+        import rawpy
+
+        names = source._names()
+        if not names:
+            raise ValueError(f"{Path(source.path).name}: no DNG frames")
+        with rawpy.imread(source._bytes(names[0])) as raw:
+            for name, r in rects.items():
+                raw_cells(raw, r, name)
+        return
+    info = source.info()
+    for name, r in rects.items():
+        images.check_roi(r, (info["width"], info["height"]), f"region '{name}'")
 
 
 def extract(
@@ -442,7 +568,11 @@ def extract(
     """
     if any(isinstance(r, np.ndarray) for r in rois.values()):
         return _extract_masks(source, rois, max_frames, progress)
+    for name, r in rois.items():
+        if len(r) != 4 or not all(np.isfinite(float(v)) and float(v) == int(v) for v in r):
+            raise ValueError(f"region '{name}': ROI {tuple(r)} must be four whole numbers")
     rects = {k: tuple(int(v) for v in r) for k, r in rois.items()}
+    _check_rects(source, rects)
     workers = workers or default_workers()
     path = str(source.path)
     if isinstance(source, RawSequence):
@@ -511,9 +641,19 @@ def extract(
         rows = [r for _, rs in results for r in rs]
     else:
         fps = source.info()["fps"] or 30.0
+        try:
+            stitched = _stitch(results)
+        except SeekAmbiguous as exc:
+            # Where a seek landed cannot be told from the frames: decode from the start.
+            warnings.warn(
+                f"video segments could not be aligned ({exc}); reading the video in one pass",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            stitched = _video_task(path, 0, stop if max_frames else None, rects)
         rows = [
             {"t_s": r["_k"] / fps, **{k: v for k, v in r.items() if k != "_k"}}
-            for r in _stitch(results)
+            for r in stitched
             if r["_k"] % source.stride == 0
         ]
     df = pd.DataFrame(rows).sort_values("t_s").reset_index(drop=True)
