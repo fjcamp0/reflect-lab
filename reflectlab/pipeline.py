@@ -73,6 +73,12 @@ class Config:
     scan_rate_V_s: float | None = None  # for CV exports without a time column
     clock: str = "auto"  # 'auto' (match step times) or 'manual'
     clock_offset_s: float = 0.0  # t_echem = t_optical + offset
+    # Regions measured through a mask instead of their rectangle: name → the mask's
+    # bounding box and run lengths (video.mask_to_spec), and how it was made.
+    masks: dict[str, dict] = field(default_factory=dict)
+    # How the masks were protected from selection bias: 'geometry', 'first cycle', 'none'.
+    mask_bias_control: str = "geometry"
+    first_cycle_end_s: float | None = None  # 'first cycle': steps before this are left out
 
     def to_yaml(self) -> str:
         """YAML text of the configuration; short lists ([x, y, w, h]) on one line."""
@@ -177,15 +183,23 @@ def preview(cfg: Config, k: int = 0) -> tuple[np.ndarray, float]:
 # ─── Extraction and calibration ───────────────────────────────────────────────
 
 
+def extraction_rois(cfg: Config) -> dict:
+    """Regions to read: (x, y, w, h) rectangles, or video.Masked where a mask is set."""
+    out = {}
+    for k, r in cfg.rois.items():
+        out[k] = video.mask_from_spec(cfg.masks[k]) if k in cfg.masks else tuple(int(v) for v in r)
+    return out
+
+
 def extract_stats(cfg: Config, progress=None, max_frames: int | None = None) -> pd.DataFrame:
     """Per-frame channel means of every ROI; values in [0, 1] (codes / 255 for video)."""
     if not cfg.rois:
         raise ValueError("no ROIs defined")
     if is_still_source(cfg):
-        rows = stills.roi_samples(cfg.source, {k: tuple(r) for k, r in cfg.rois.items()})
-        return pd.DataFrame(rows).mean().to_frame().T
+        rows = stills.roi_samples(cfg.source, extraction_rois(cfg))
+        return pd.DataFrame(rows).mean(numeric_only=True).to_frame().T
     src = open_source(cfg)
-    rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
+    rois = extraction_rois(cfg)
     # Electrodes keep code histograms, to be decoded before they are averaged (audit #6).
     df = video.extract(src, rois, max_frames=max_frames, progress=progress, hist=cfg.electrodes)
     if isinstance(src, video.EncodedVideo):
@@ -525,6 +539,13 @@ def step_merit(
             )
             st.insert(0, "channel", c.replace("R", "", 1) if c != "Y" else "Y")
             st.insert(0, "electrode", el)
+            if (
+                el in cfg.masks
+                and cfg.mask_bias_control == "first cycle"
+                and cfg.first_cycle_end_s is not None
+            ):
+                # The mask was built on the first cycle: measure the later ones only.
+                st = st[st.t_switch_s >= cfg.first_cycle_end_s]
             rows.append(st)
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
@@ -725,7 +746,7 @@ def state_samples(cfg: Config, state: State, n_avg: int = 3) -> pd.DataFrame:
     Values in [0, 1] as extract_stats gives them. Frames: k − n_avg … k + n_avg (clipped
     to the recording). Photo: stills.BLOCKS² spatial sub-blocks of every ROI.
     """
-    rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
+    rois = extraction_rois(cfg)
     if state.path:
         tiles = [k for k in rois if k not in cfg.electrodes]
         df = pd.DataFrame(stills.roi_samples(state.path, rois, whole=tiles, hist=cfg.electrodes))

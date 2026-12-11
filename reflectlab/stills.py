@@ -90,17 +90,30 @@ def roi_samples(path: str | Path, rois: dict[str, tuple], whole=(), hist=()) -> 
     8-bit encoded regions named in `hist` also carry their code histogram (audit #6).
     """
     p = Path(path)
-    split = {
-        k: ([tuple(int(v) for v in r)] if k in whole else _blocks(tuple(int(v) for v in r)))
-        for k, r in rois.items()
-    }
+
+    def parts(k, r):
+        if isinstance(r, video.Masked):
+            # A masked region: the blocks of its box, each keeping the mask's pixels.
+            x0, y0 = r.rect[:2]
+            blocks = [r.rect] if k in whole else _blocks(r.rect)
+            out = []
+            for bx, by, bw, bh in blocks:
+                sub = r.mask[by - y0 : by - y0 + bh, bx - x0 : bx - x0 + bw]
+                if sub.any():
+                    out.append(video.Masked((bx, by, bw, bh), sub))
+            return out
+        r = tuple(int(v) for v in r)
+        return [r] if k in whole else _blocks(r)
+
+    split = {k: parts(k, r) for k, r in rois.items()}
     n = max(len(b) for b in split.values())
     rows = [{"t_s": 0.0} for _ in range(n)]
 
     def put(i, k, block, stats):
+        npx = int(block.mask.sum()) if isinstance(block, video.Masked) else block[2] * block[3]
         for j in range(n) if k in whole else [i]:
             rows[j].update(stats)
-            rows[j][f"{k}_npx"] = block[2] * block[3]
+            rows[j][f"{k}_npx"] = npx
 
     if is_raw(p):
         import rawpy
@@ -114,9 +127,11 @@ def roi_samples(path: str | Path, rois: dict[str, tuple], whole=(), hist=()) -> 
     full = 65535.0 if depth == 16 else 255.0
     W, H = rgb.shape[1], rgb.shape[0]
     for k, blocks in split.items():
-        for i, (x, y, w, h) in enumerate(blocks):
+        for i, b in enumerate(blocks):
+            x, y, w, h = b.rect if isinstance(b, video.Masked) else b
             images.check_roi((x, y, w, h), (W, H), p.name)
-            px = rgb[y : y + h, x : x + w].reshape(-1, 3)
+            crop = rgb[y : y + h, x : x + w]
+            px = crop[b.mask] if isinstance(b, video.Masked) else crop.reshape(-1, 3)
             c = px.astype(np.float64)
             m = c.mean(axis=0) / full
             st = {
@@ -127,5 +142,5 @@ def roi_samples(path: str | Path, rois: dict[str, tuple], whole=(), hist=()) -> 
             }
             if k in hist and depth == 8:
                 st[f"{k}{video.HIST}"] = video.code_histogram(px)
-            put(i, k, (x, y, w, h), st)
+            put(i, k, b, st)
     return rows

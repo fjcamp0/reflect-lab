@@ -48,6 +48,62 @@ from reflectlab import images
 ROI = tuple[int, int, int, int]
 
 
+@dataclass(eq=False)
+class Masked:
+    """A region given by a boolean mask inside its bounding box, both in full-resolution
+    viewer pixels: only the pixels of the mask count. Read on the fast path: the box is
+    cropped and the mask applied inside it."""
+
+    rect: ROI
+    mask: np.ndarray  # (h, w) bool, the box's size
+
+    def __post_init__(self):
+        x, y, w, h = self.rect
+        self.mask = np.asarray(self.mask, dtype=bool)
+        if self.mask.shape != (h, w):
+            raise ValueError(f"mask {self.mask.shape} does not match its box {w} × {h}")
+        if not self.mask.any():
+            raise ValueError("the mask selects no pixel")
+
+    def full(self, shape: tuple[int, int]) -> np.ndarray:
+        """The mask in a full frame of `shape` (rows, columns)."""
+        x, y, w, h = self.rect
+        out = np.zeros(shape, dtype=bool)
+        out[y : y + h, x : x + w] = self.mask
+        return out
+
+
+def mask_to_spec(mask: np.ndarray, how: str = "") -> dict:
+    """A full-frame mask as {'bbox': [x, y, w, h], 'rle': [...], 'how': ...}, for YAML.
+
+    The run lengths alternate False, True, … over the bounding box in row order.
+    """
+    ys, xs = np.nonzero(mask)
+    if not ys.size:
+        raise ValueError("empty mask")
+    x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    flat = np.asarray(mask[y0:y1, x0:x1], dtype=bool).ravel()
+    change = np.flatnonzero(np.diff(flat.astype(np.int8))) + 1
+    runs = np.diff(np.concatenate([[0], change, [flat.size]])).tolist()
+    if flat[0]:
+        runs = [0] + runs
+    return {"bbox": [x0, y0, x1 - x0, y1 - y0], "rle": [int(r) for r in runs], "how": how}
+
+
+def mask_from_spec(spec: dict) -> Masked:
+    """The Masked region of a mask_to_spec dict."""
+    x, y, w, h = (int(v) for v in spec["bbox"])
+    vals = np.zeros(w * h, dtype=bool)
+    pos, on = 0, False
+    for r in spec["rle"]:
+        vals[pos : pos + int(r)] = on
+        pos += int(r)
+        on = not on
+    if pos != w * h:
+        raise ValueError(f"mask run lengths cover {pos} pixels, its box {w * h}")
+    return Masked((x, y, w, h), vals.reshape(h, w))
+
+
 # ─── Encoded video ────────────────────────────────────────────────────────────
 
 
@@ -393,19 +449,22 @@ def code_histogram(rgb_px: np.ndarray) -> np.ndarray:
     return np.stack([np.bincount(px[:, j], minlength=256) for j in range(3)]).astype(dtype)
 
 
-def _encoded_crop_stats(bgr: np.ndarray, rois: dict[str, ROI], hist=()) -> dict:
+def _encoded_crop_stats(bgr: np.ndarray, rois: dict, hist=()) -> dict:
     """Channel means (codes 0-255) and saturated fraction of each ROI of a BGR frame;
-    for the regions named in `hist`, also their code histogram (see code_histogram)."""
+    for the regions named in `hist`, also their code histogram (see code_histogram).
+    A Masked region counts only the pixels of its mask."""
     out = {}
-    for name, (x, y, w, h) in rois.items():
+    for name, r in rois.items():
+        x, y, w, h = r.rect if isinstance(r, Masked) else r
         if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > bgr.shape[1] or y + h > bgr.shape[0]:
             images.check_roi((x, y, w, h), (bgr.shape[1], bgr.shape[0]), f"region '{name}'")
-        c = bgr[y : y + h, x : x + w]
-        m = c.reshape(-1, 3).mean(axis=0)
+        crop = bgr[y : y + h, x : x + w]
+        c = crop[r.mask] if isinstance(r, Masked) else crop.reshape(-1, 3)
+        m = c.mean(axis=0)
         out[f"{name}_R"], out[f"{name}_G"], out[f"{name}_B"] = float(m[2]), float(m[1]), float(m[0])
-        out[f"{name}_sat"] = float(np.mean((c >= 255).any(axis=2)))
+        out[f"{name}_sat"] = float(np.mean((c >= 255).any(axis=1)))
         if name in hist:
-            out[f"{name}{HIST}"] = code_histogram(c[..., ::-1])
+            out[f"{name}{HIST}"] = code_histogram(c[:, ::-1])
     return out
 
 
@@ -422,7 +481,20 @@ def _raw_crop_stats(raw, rois: dict[str, ROI]) -> dict:
     black, white = (v.astype(np.float32) for v in images.raw_levels(raw))
     letter = _channel_of(raw)
     out = {}
+    half = None
     for name, roi in rois.items():
+        if isinstance(roi, Masked):
+            # A mask needs the oriented half-resolution image: every cell it touches.
+            if half is None:
+                half = raw_to_half_rgb(raw, saturation=True)
+            rgb, sat = half
+            full = roi.full((2 * rgb.shape[0], 2 * rgb.shape[1]))
+            m = bin2(full.astype(np.float32)) > 0
+            px = rgb[m]
+            for k, c in enumerate("RGB"):
+                out[f"{name}_{c}"] = float(px[:, k].mean())
+            out[f"{name}_sat"] = float(np.mean(sat[m]))
+            continue
         y0, y1, x0, x1 = raw_cells(raw, roi, name)
         cidx = colors[y0:y1, x0:x1]
         lin = (bayer[y0:y1, x0:x1].astype(np.float32) - black[cidx]) / (white[cidx] - black[cidx])
@@ -593,10 +665,12 @@ def extract(
     if any(isinstance(r, np.ndarray) for r in rois.values()):
         return _extract_masks(source, rois, max_frames, progress, hist)
     for name, r in rois.items():
+        if isinstance(r, Masked):
+            continue
         if len(r) != 4 or not all(np.isfinite(float(v)) and float(v) == int(v) for v in r):
             raise ValueError(f"region '{name}': ROI {tuple(r)} must be four whole numbers")
-    rects = {k: tuple(int(v) for v in r) for k, r in rois.items()}
-    _check_rects(source, rects)
+    rects = {k: (r if isinstance(r, Masked) else tuple(int(v) for v in r)) for k, r in rois.items()}
+    _check_rects(source, {k: (r.rect if isinstance(r, Masked) else r) for k, r in rects.items()})
     workers = workers or default_workers()
     path = str(source.path)
     if isinstance(source, RawSequence):
