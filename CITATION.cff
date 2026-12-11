@@ -8,7 +8,7 @@ authors:
   - family-names: del Campo
     given-names: F. Javier
     affiliation: "BCMaterials, Basque Center for Materials, Applications and Nanostructures"
-version: 1.0.0
+version: "1.0"
 date-released: 2026-12-11
 license: Apache-2.0
 repository-code: "https://github.com/fjcamp0/reflect-lab"
