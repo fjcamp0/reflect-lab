@@ -64,7 +64,11 @@ class Config:
     gains_per_frame: bool = True
     calib_frames: int = 15
     echem_path: str | None = None
-    current_unit: str = "µA"
+    current_unit: str = "µA"  # fallback when the file does not state its current unit
+    current_unit_force: bool = False  # use current_unit even when the file states another
+    technique: str = "auto"  # 'auto' (file metadata, else the record's shape), 'CA', 'CV'
+    pssession_measurement: int = 0  # PSTrace session: which measurement
+    pssession_scans: list[int] | None = None  # and which of its scans (None: all, joined)
     area_cm2: float | None = None
     scan_rate_V_s: float | None = None  # for CV exports without a time column
     clock: str = "auto"  # 'auto' (match step times) or 'manual'
@@ -377,18 +381,38 @@ def reflectance(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFr
 
 
 def load_echem(cfg: Config, data: bytes | None = None, name: str | None = None) -> echem.EChem:
-    """Read the electrochemical file (from disk, or from uploaded bytes)."""
-    if data is not None:
-        import tempfile
+    """Read the electrochemical file (from disk, or from uploaded bytes).
 
-        # The readers take paths; an uploaded file is written to a temporary one.
-        suffix = Path(name or "upload.csv").suffix
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as fh:
+    The readers take paths: uploaded bytes go to a temporary file, closed before it is
+    read (Windows will not open a file twice) and deleted afterwards, whether or not the
+    file could be read (audit #26).
+    """
+    if data is None:
+        return _read_echem(cfg, Path(cfg.echem_path))
+    import os
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(suffix=Path(name or "upload.csv").suffix)
+    try:
+        with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-            path = Path(fh.name)
-    else:
-        path = Path(cfg.echem_path)
-    e = echem.read(path, cfg.current_unit)
+        e = _read_echem(cfg, Path(tmp))
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    if name:
+        e.meta["source"] = name
+    return e
+
+
+def _read_echem(cfg: Config, path: Path) -> echem.EChem:
+    e = echem.read(
+        path,
+        cfg.current_unit,
+        force_unit=cfg.current_unit_force,
+        technique=cfg.technique,
+        measurement=cfg.pssession_measurement,
+        scans=cfg.pssession_scans,
+    )
     if e.t is None and cfg.scan_rate_V_s:
         e = echem.with_time_from_scan_rate(e, cfg.scan_rate_V_s)
     return e

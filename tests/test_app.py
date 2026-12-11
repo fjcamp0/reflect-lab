@@ -16,7 +16,7 @@ def test_app_renders_empty():
     at = AppTest.from_file(APP, default_timeout=60).run()
     assert not at.exception
     assert len(at.tabs) == 7
-    assert any('reflect-lab manual' in m.value for m in at.markdown)
+    assert any("reflect-lab manual" in m.value for m in at.markdown)
 
 
 def test_app_runs_analysis(synthetic_video):  # noqa: F811

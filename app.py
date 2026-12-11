@@ -20,7 +20,7 @@ import streamlit as st
 from PIL import Image, ImageDraw
 from streamlit_image_coordinates import streamlit_image_coordinates
 
-from reflectlab import __version__, checker, merit, pipeline, plots, transfer
+from reflectlab import __version__, checker, echem, merit, pipeline, plots, transfer
 
 HERE = Path(__file__).parent
 st.set_page_config(
@@ -552,7 +552,50 @@ with tabs[3]:
     )
     cfg.current_unit, cfg.area_cm2 = unit, (area or None)
     cfg.scan_rate_V_s = rate or None
+    d1, d2 = st.columns(2)
+    cfg.current_unit_force = d1.checkbox(
+        "Use this current unit even if the file states another",
+        value=cfg.current_unit_force,
+        help="Units written in the column headers win by default; time and potential "
+        "are converted to s and V.",
+    )
+    cfg.technique = d2.selectbox(
+        "Technique",
+        list(echem.TECHNIQUES),
+        index=list(echem.TECHNIQUES).index(cfg.technique),
+        help="auto: the file's own metadata, else the shape of the potential "
+        "(held between steps: CA; swept at a steady rate: CV).",
+    )
     upe = st.file_uploader("Electrochemical file", type=["pssession", "csv", "txt", "dat"])
+    if upe is not None and upe.name.lower().endswith(".pssession"):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "s.pssession"
+            tmp.write_bytes(upe.getvalue())
+            try:
+                meas = echem.pssession_scans(tmp)
+            except ValueError:
+                meas = []
+        if meas:
+            m1, m2 = st.columns(2)
+            labels = [
+                f"{k}: {title} ({len(sc)} scan{'s' * (len(sc) > 1)})" for k, sc, title in meas
+            ]
+            k = m1.selectbox(
+                "Measurement in the session",
+                range(len(meas)),
+                index=min(cfg.pssession_measurement, len(meas) - 1),
+                format_func=lambda i: labels[i],
+            )
+            have = meas[k][1]
+            chosen = m2.multiselect(
+                "Scans (joined on one clock)",
+                have,
+                default=[s for s in (cfg.pssession_scans or have) if s in have] or have,
+            )
+            cfg.pssession_measurement = k
+            cfg.pssession_scans = None if sorted(chosen) == sorted(have) else sorted(chosen)
     if upe is not None and ss.echem_name != upe.name:
         try:
             ss.echem = pipeline.load_echem(cfg, upe.getvalue(), upe.name)
@@ -573,6 +616,22 @@ with tabs[3]:
         )
         if e.meta.get("current_unit_assumed"):
             st.caption(f"The file does not state the current unit; {unit} assumed.")
+        elif e.meta.get("current_unit_source") == "forced":
+            st.caption(f"Current read as {unit}, as forced above.")
+        units = [
+            f"{q} in {e.meta[k]}"
+            for q, k in (("time", "time_unit_in_file"), ("potential", "potential_unit_in_file"))
+            if k in e.meta
+        ]
+        if units:
+            st.caption("Read with " + ", ".join(units) + "; converted to s and V.")
+        if e.technique == "unknown":
+            st.warning(
+                "The technique could not be told from the file: choose CA or CV above "
+                "and load the file again."
+            )
+        if "scans" in e.meta:
+            st.caption(f"PSTrace scans used: {e.meta['scans']}.")
         import matplotlib.pyplot as plt
 
         fig, ax = plt.subplots(figsize=(7, 2.6))

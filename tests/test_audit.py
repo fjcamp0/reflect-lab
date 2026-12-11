@@ -1,0 +1,170 @@
+"""Regression tests for the Codex audit of version 1.0 (commit 5bff71b), one per case.
+
+Each test names its finding (#n) in the audit report and reproduces the case it found.
+"""
+
+import numpy as np
+import pytest
+
+from reflectlab import echem, pipeline
+from reflectlab.vendor import palmsens
+
+# ─── A1 · electrochemistry input ──────────────────────────────────────────────
+
+
+def test_01_header_units_win_and_convert_to_si(tmp_path):
+    """#1: 'Time (ms);Potential (mV);Current (mA)' read as s, V and µA."""
+    p = tmp_path / "ca.txt"
+    p.write_text("Time (ms);Potential (mV);Current (mA)\n0;100;1\n500;100;1\n1000;-200;-1\n")
+    e = echem.read(p, "µA")  # the app's default unit is only a fallback
+    assert np.allclose(e.t, [0, 0.5, 1.0])
+    assert np.allclose(e.E, [0.1, 0.1, -0.2])
+    assert np.allclose(e.I, [1e-3, 1e-3, -1e-3])
+    assert e.meta["current_unit_source"] == "header"
+
+
+def test_01_forced_unit_overrides_header(tmp_path):
+    p = tmp_path / "ca.txt"
+    p.write_text("Time (s);Current (mA)\n0;1\n1;1\n")
+    e = echem.read(p, "µA", force_unit=True)
+    assert np.allclose(e.I, 1e-6)
+    assert e.meta["current_unit_source"] == "forced"
+
+
+def test_01_unsupported_unit_is_rejected(tmp_path):
+    p = tmp_path / "ca.txt"
+    p.write_text("Time (fortnights);Current (A)\n0;1\n1;1\n")
+    with pytest.raises(ValueError, match="time unit"):
+        echem.read(p)
+
+
+def _stacked(rows: list[str]) -> str:
+    head = '"Workspace";"w"\n"Primary axis"\n"EcCurve_ch1_1"\n"x";"y"\n'
+    return head + "\n".join(rows) + "\n"
+
+
+def test_03_semicolon_decimal_comma_with_dot_thousands(tmp_path):
+    """#3: '1.234,56' in a decimal-comma file was read as 1.23456."""
+    p = tmp_path / "a.csv"
+    p.write_text(_stacked(['"0,0";"1.234,56"', '"10,0";"2,5"', '"20,0";"-3,0"']))
+    e = echem.from_spelec(p)
+    assert np.allclose(e.I / 1e-6, [1234.56, 2.5, -3.0])
+
+
+def test_03_comma_layout_quoted_thousands_do_not_truncate(tmp_path):
+    """#3: a quoted "1,234.56" ended the curve silently."""
+    p = tmp_path / "b.csv"
+    lines = [
+        "Workspace,,Secondary axis,",
+        ",,Spectra vs Time,",
+        "EcCurve_ch1_1,,,",
+        "x,y,x,y",
+        "0,1.0,0,0.5",
+        '10,"1,234.56",10,0.6',
+        "20,3.0,20,0.7",
+    ]
+    p.write_text("\n".join(lines) + "\n")
+    e = echem.from_spelec(p)
+    assert e.I.size == 3
+    assert np.isclose(e.I[1] / 1e-6, 1234.56)
+
+
+def test_03_malformed_number_is_reported(tmp_path):
+    p = tmp_path / "c.csv"
+    p.write_text(_stacked(['"0,0";"1,0"', '"10,0";"1,2,3"', '"20,0";"2,0"']))
+    with pytest.raises(ValueError, match="malformed"):
+        echem.from_spelec(p)
+
+
+def test_04_potential_steps_are_not_called_cv(tmp_path):
+    """#4: a stepped-potential CA with ΔE > 50 mV was classified as CV."""
+    t = np.arange(0, 40, 0.1)
+    E = np.where((t // 10) % 2 == 0, 0.5, -0.5)
+    I = np.where(np.diff(E, prepend=E[0]) != 0, 1e-3, 1e-5)
+    p = tmp_path / "steps.txt"
+    p.write_text(
+        "Time (s);Potential (V);Current (A)\n"
+        + "\n".join(f"{a:.2f};{b:.3f};{c:.3e}" for a, b, c in zip(t, E, I, strict=True))
+    )
+    assert echem.read(p).technique == "CA"
+
+
+def test_04_triangular_sweep_is_cv(tmp_path):
+    t = np.arange(0, 40, 0.05)
+    E = 0.5 - np.abs(((t / 10) % 2) - 1)  # 0.1 V/s triangle between -0.5 and 0.5 V
+    p = tmp_path / "cv.txt"
+    p.write_text(
+        "Time (s);Potential (V);Current (A)\n"
+        + "\n".join(f"{a:.3f};{b:.4f};{1e-6 * b:.3e}" for a, b in zip(t, E, strict=True))
+    )
+    assert echem.read(p).technique == "CV"
+    assert echem.read(p, technique="CA").technique == "CA"  # an explicit choice wins
+
+
+def _pssession(tmp_path, n_scans=2):
+    """A minimal two-scan CV session, in PSTrace's JSON layout."""
+    t = [0.0, 1.0, 2.0]
+    values = [
+        {
+            "arraytype": 0,
+            "description": "time",
+            "unit": {"type": "Time"},
+            "datavalues": [{"v": v} for v in t],
+        }
+    ]
+    for k in range(1, n_scans + 1):
+        values.append(
+            {
+                "arraytype": 1,
+                "description": f"scan{k}",
+                "unit": {"type": "Volt"},
+                "datavalues": [{"v": v} for v in (0.0, 0.5, 0.0)],
+            }
+        )
+        values.append(
+            {
+                "arraytype": 2,
+                "description": f"scan{k}",
+                "unit": {"type": "Ampere"},
+                "datavalues": [{"v": k * v} for v in (1.0, 2.0, 3.0)],
+            }
+        )
+    session = {
+        "coreversion": "5",
+        "measurements": [
+            {
+                "title": "Cyclic Voltammetry [1]",
+                "method": "#\nTECHNIQUE=5\nSCAN_RATE=0.5\n",
+                "dataset": {"values": values},
+            }
+        ],
+    }
+    return session
+
+
+def test_24_pssession_joins_all_scans(tmp_path, monkeypatch):
+    """#24: only the first scan of a two-scan session was kept."""
+    session = _pssession(tmp_path)
+    monkeypatch.setattr(palmsens, "_decode", lambda raw: session)
+    p = tmp_path / "s.pssession"
+    p.write_bytes(b"x")
+    e = echem.read(p)
+    assert e.I.size == 6
+    assert np.all(np.diff(e.t) > 0)  # one continuous clock
+    assert e.meta["scans"] == [1, 2]
+    one = echem.read(p, scans=[2])
+    assert np.allclose(one.I, [2, 4, 6])
+    assert one.meta["scans"] == [2]
+
+
+def test_26_upload_temp_file_is_deleted(tmp_path, monkeypatch):
+    """#26: every upload left a temporary file behind."""
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    data = b"Time (s);Current (A)\n0;1\n1;1\n2;1\n"
+    pipeline.load_echem(pipeline.Config(), data, "x.txt")
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(ValueError):
+        pipeline.load_echem(pipeline.Config(), b"nothing numeric", "y.txt")
+    assert not list(tmp_path.iterdir())

@@ -37,7 +37,7 @@ Everything runs on this computer. Recordings are opened from their path and are 
 | RAW video | a **folder** or a **.zip** of `.dng` frames | As MotionCam Pro writes them. Frames named `frame-NNNNNN.dng` are timed by their number; other names are taken in name order. The frame rate is typed in tab 1 (DNG files carry no time). |
 | Photo, encoded | `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`, `.bmp` | RGB, 8-bit; TIFF also 16-bit. Not accepted: greyscale or palette images, 16-bit PNG (save as 16-bit TIFF). The EXIF orientation is applied. |
 | Photo, RAW | `.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.raf`, `.rw2`, `.pef`, `.srw`, `.x3f`, `.arq` | Read as linear sensor data from the Bayer mosaic. |
-| Electrochemistry | PalmSens `.pssession`; SPELEC / DropView `.csv`; any text export (`.txt`, `.csv`, `.dat`) | Text exports need named columns: *time*, *potential* or *E*, *current* or *I*. Units are read from the header (`Current/µA`…); DropView writes none, so give the unit in tab 4 (µA by default). |
+| Electrochemistry | PalmSens `.pssession`; SPELEC / DropView `.csv`; any text export (`.txt`, `.csv`, `.dat`) | Text exports need named columns: *time*, *potential* or *E*, *current* or *I*. Units declared in the header win (`Time (ms)`, `E/mV`, `Current/µA`…) and are converted to s, V and A; an unrecognised unit is rejected. A missing unit is assumed (s, V, and the current unit of tab 4), and the app says so. DropView writes none, so give the current unit in tab 4 (µA by default). A `.pssession` with several scans is read with all of them joined on one clock unless you choose some. |
 
 A single photo can be the source in tab 1: the regions are drawn on it and it is compared
 with a second photo in tab 6.
@@ -75,9 +75,15 @@ coordinates (pixels of the full-resolution frame); edit them, or tick *delete*.
   profile and the check tiles before the whole recording is read.
 
 ### 4 · Electrochemistry
-Load the file of the same experiment. Give the current unit if the file does not, the
-electrode area (for charge density and colouration efficiency) and, for a CV exported
-without time, the scan rate. Potential steps are found in the current.
+Load the file of the same experiment. Give the current unit if the file does not (tick
+*Use this current unit even if the file states another* only to overrule a wrong header),
+the electrode area (for charge density and colouration efficiency) and, for a CV exported
+without time, the scan rate. The technique comes from the file's metadata when it has
+any, otherwise from the shape of the potential: held between a few jumps is a potential-step
+record (CA), swept at a steady rate is a CV. The potential range alone does not decide it.
+If neither applies, choose CA or CV yourself. For a PalmSens session, choose the
+measurement and its scans; PSTrace restarts the time at each scan, and the scans chosen
+are joined on one clock. Potential steps are found in the current.
 
 ### 5 · Analysis
 *Run the analysis* reads every frame, fits, decodes and computes. Then:
@@ -160,6 +166,10 @@ gains_per_frame: true  # refit the gains on every frame (lamp drift)
 calib_frames: 15       # frames averaged to fit the curve
 echem_path: null       # electrochemical file (or load it in tab 4)
 current_unit: µA       # A | mA | µA | nA, when the file does not say
+current_unit_force: false  # true: use current_unit even if the file states another
+technique: auto        # auto | CA | CV
+pssession_measurement: 0   # PSTrace session: which measurement
+pssession_scans: null  # and which scans, e.g. [2, 3]; null = all, joined
 area_cm2: 0.126        # electrode area, for charge density and η
 scan_rate_V_s: null    # CVs exported without a time column
 clock: auto            # auto | manual
