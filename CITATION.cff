@@ -1,7 +1,8 @@
 cff-version: 1.2.0
 message: >-
-  If you use reflect-lab, please cite the article that introduced the LEGO luminance
-  checker (preferred citation below) and, if useful, this software.
+  reflect-lab is based on the article that introduced the LEGO luminance checker and on
+  its original code by Tecnalia. If you use reflect-lab, please cite the article
+  (preferred citation below) and, if useful, this software.
 title: "reflect-lab: reflectance spectroelectrochemistry from camera video"
 type: software
 authors:
@@ -53,8 +54,9 @@ references:
     title: electrochromic_characterization
     abstract: >-
       The original implementation of the LEGO luminance checker method, released with the
-      article by Tecnalia Research & Innovation (MIT License). reflect-lab is an independent
-      re-implementation and contains none of its code.
+      article by Tecnalia Research & Innovation (MIT License). reflect-lab is new code
+      written with this implementation in view and is based on it: no file was copied,
+      but the work derives from it.
     authors:
       - family-names: Galán
         given-names: Pablo
