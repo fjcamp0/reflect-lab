@@ -7,19 +7,26 @@ Mater. Res. 2011, 41, 241):
 
     contrast ratio      CR = R_bleached / R_coloured                       (eq. 1)
     WCAG contrast       CR_Y = (Y_light + 0.05) / (Y_dark + 0.05)          (eq. 3)
+                        luminance only, lighter over darker, so CR_Y ≥ 1
+    offset ratio        (R_bleached + 0.05) / (R_coloured + 0.05) for any channel:
+                        the same arithmetic, but directional and not WCAG
     optical density     ΔOD = log10(R_bleached / R_coloured)
     response time       t_x: time after the potential step at which x % of the
                         optical change has happened (t90, t95)
-    first-order τ       R(t) = R_∞ + (R_0 − R_∞) exp(−(t − t_s)/τ)
+    first-order τ       R(t) = R_∞ + (R_0 − R_∞) exp(−(t − t_s)/τ), τ > 0
     charge              Q = ∫ I dt over the step, per unit area
-    colouration eff.    η = ΔOD / (Q / A)   (cm² C⁻¹), at the same conversion
+    colouration eff.    η = ΔOD95 / (Q95 / A)   (cm² C⁻¹), where ΔOD95 is the optical
+                        density change between the reflectance at the switch and the
+                        reflectance actually reached at t95, and Q95 the charge passed
+                        up to t95 (Velasco et al., eq. 2: η = ΔA / Q, "the charge
+                        involved in a 90% or 95% change"). For colouring and bleaching.
 
 In reflection the light crosses the film twice, so ΔOD from reflectance is twice the
 single-pass absorbance change: η values from reflectance are not directly comparable
 with transmission η unless halved. This module reports the reflectance value and says so.
 
-Potential steps are found in the current (each step reverses its sign and gives a
-spike) or given explicitly as switch times.
+Potential steps are found in the potential when the record has it, else in the
+current (each step reverses its sign and gives a spike), or given explicitly.
 
 Inputs:  time arrays (s), optical signal (any linear unit), current (A).
 Outputs: pandas DataFrames, one row per step.
@@ -42,30 +49,57 @@ def delta_od(r_bleached, r_coloured):
     return np.log10(contrast_ratio(r_bleached, r_coloured))
 
 
-def detect_switches(t, I, jump_factor: float = 20.0, min_gap_s: float | None = None):
-    """Times of potential steps: the onsets of abrupt current spikes.
-
-    A step changes the current between two samples by far more than anything else in
-    the record does, so a sample counts when |ΔI| exceeds `jump_factor` times the median
-    |ΔI| and |I| grows (the onset of a spike, not its decay). Samples closer than
-    `min_gap_s` to an accepted one belong to the same spike. No sign test: once the
-    tail has decayed into the noise, its sign before the step is random. Thresholds on
-    |I| itself failed on the WO3 data: short pulses never let the current decay, and
-    small steps fall below a fraction of the largest spike. The switch time is placed
-    half-way between the two samples on either side of the jump.
-    """
-    t, I = np.asarray(t, float), np.asarray(I, float)
-    d = np.abs(np.diff(I))
-    big = jump_factor * np.median(d)
-    k = np.flatnonzero((d > big) & (np.abs(I[1:]) > np.abs(I[:-1]))) + 1
-    times = 0.5 * (t[k - 1] + t[k])
-    if min_gap_s is None:
-        min_gap_s = 5 * float(np.median(np.diff(t)))
+def _merge_close(times, min_gap_s: float) -> np.ndarray:
+    """Keep the first of every group of times closer than `min_gap_s` to the last kept."""
     keep = []
     for s in times:
         if not keep or s - keep[-1] >= min_gap_s:
             keep.append(float(s))
     return np.array(keep)
+
+
+def detect_switches(
+    t,
+    I,
+    E=None,
+    jump_factor: float = 20.0,
+    min_gap_s: float | None = None,
+    min_step_V: float = 0.01,
+):
+    """Times of potential steps, from the potential if given, else from the current.
+
+    Potential: a step is a jump |ΔE| larger than both `jump_factor` times the median
+    |ΔE| and `min_step_V`. The current is not looked at.
+
+    Current only: a sample counts when |ΔI| exceeds `jump_factor` times the median |ΔI|
+    and either |I| grows (the onset of a spike, not its decay) or the current reverses
+    its sign (+1 → −1, or to a smaller current of the other sign, where |I| does not
+    grow). No test on the sign before the step otherwise: once the tail has decayed
+    into the noise its sign is random. Thresholds on |I| itself failed on the WO3
+    data: short pulses never let the current decay, and small steps fall below a
+    fraction of the largest spike.
+
+    Either way the switch time is placed half-way between the two samples on either
+    side of the jump, and samples closer than `min_gap_s` to an accepted one belong
+    to the same step.
+    """
+    t, I = np.asarray(t, float), np.asarray(I, float)
+    if min_gap_s is None:
+        min_gap_s = 5 * float(np.median(np.diff(t)))
+    if E is not None:
+        E = np.asarray(E, float)
+        ok = np.isfinite(E)
+        if E.shape == t.shape and ok.sum() > 1 and np.ptp(E[ok]) >= min_step_V:
+            tt, EE = t[ok], E[ok]
+            dE = np.abs(np.diff(EE))
+            k = np.flatnonzero(dE > max(jump_factor * np.median(dE), min_step_V)) + 1
+            return _merge_close(0.5 * (tt[k - 1] + tt[k]), min_gap_s)
+    d = np.abs(np.diff(I))
+    big = jump_factor * np.median(d)
+    onset = np.abs(I[1:]) > np.abs(I[:-1])
+    reversal = I[1:] * I[:-1] < 0
+    k = np.flatnonzero((d > big) & (onset | reversal)) + 1
+    return _merge_close(0.5 * (t[k - 1] + t[k]), min_gap_s)
 
 
 def detect_switches_optical(
@@ -119,6 +153,72 @@ def _time_to(t, y, y0, y_end, frac):
     return float(t[j - 1] + (frac - p0) / (p1 - p0) * (t[j] - t[j - 1]))
 
 
+def _coverage_problem(t, t0: float, t1: float) -> str:
+    """Why the current record t cannot give the charge from t0 to t1 ('' if it can).
+
+    The record must have a sample within two sampling intervals of each end (a switch
+    detected in a one-sample gap of the record lies 1.5 intervals from the next sample)
+    and no gap longer than five sampling intervals in between.
+    """
+    if t.size < 2:
+        return "current record has fewer than two samples"
+    dt = float(np.median(np.diff(t))) * (1 + 1e-9)
+    if not np.any((t > t0) & (t < t1)):
+        return "no current sample inside the interval"
+    within = t[(t >= t0) & (t <= t1)]
+    if within[0] - t0 > 2 * dt:
+        return f"current record does not cover the start ({t0:.4g} s)"
+    if t1 - within[-1] > 2 * dt:
+        return f"current record does not cover the end ({t1:.4g} s)"
+    if within.size > 1 and np.max(np.diff(within)) > 5 * dt:
+        return "current record has a gap longer than five sampling intervals"
+    return ""
+
+
+def charge_between(t, I, t0: float, t1: float, end: str = "hold") -> tuple[float, str]:
+    """(∫ I dt from t0 to t1, reason it is NaN or '').
+
+    Integrated by trapezoids over the samples strictly inside (t0, t1) plus a value
+    inserted at each end. Boundary convention: a switch is a discontinuity of the
+    current, and a sample taken exactly at a switch belongs to the step that starts
+    there. So the current at the start t0 is the sample at t0 if there is one, else
+    the first sample inside the interval, held back to t0; with end="hold" (t1 is the
+    next switch) the current at t1 is the last sample before t1, held forward. Linear
+    interpolation across the jump would mix in the other step's current. With
+    end="interp" (t1 inside a step, such as t95, where the current is continuous) the
+    current at t1 is interpolated linearly between the samples on either side.
+    """
+    t, I = np.asarray(t, float), np.asarray(I, float)
+    why = _coverage_problem(t, t0, t1)
+    if why:
+        return np.nan, why
+    m = (t > t0) & (t < t1)
+    ti, Ii = t[m], I[m]
+    at0 = np.flatnonzero(t == t0)
+    i0 = I[at0[0]] if at0.size else Ii[0]
+    i1 = float(np.interp(t1, t, I)) if end == "interp" else Ii[-1]
+    tt, ii = np.r_[t0, ti, t1], np.r_[i0, Ii, i1]
+    return float(np.sum(0.5 * (ii[1:] + ii[:-1]) * np.diff(tt))), ""
+
+
+def _noise_sd(y) -> float:
+    """Sample-to-sample noise of a trace: robust SD of its first differences / √2."""
+    d = np.diff(np.asarray(y, float))
+    if d.size < 2:
+        return 0.0
+    return float(1.4826 * np.median(np.abs(d - np.median(d))) / np.sqrt(2))
+
+
+def wcag_contrast(y1, y2):
+    """Eq. 3 (WCAG) of two luminances on a 0–1 scale, lighter over darker, so ≥ 1.
+
+    The 0.05 stands for flare. Only for luminance Y: on a single R, G or B channel the
+    same arithmetic is not WCAG contrast.
+    """
+    y1, y2 = np.asarray(y1, float), np.asarray(y2, float)
+    return (np.maximum(y1, y2) + 0.05) / (np.minimum(y1, y2) + 0.05)
+
+
 def step_response(
     t_opt,
     signal,
@@ -128,6 +228,8 @@ def step_response(
     area_cm2: float | None = None,
     plateau_fraction: float = 0.1,
     end_time: float | None = None,
+    luminance: bool = False,
+    min_snr: float = 5.0,
 ) -> pd.DataFrame:
     """Per-step optical and electrical figures of merit.
 
@@ -136,11 +238,22 @@ def step_response(
     t_ec, I: current record (A), on the same clock, for the charge.
     area_cm2: electrode area, for charge density and colouration efficiency.
     plateau_fraction: final fraction of each step averaged as its end value.
+    luminance: the signal is luminance Y on a 0–1 scale, so the WCAG contrast
+        (eq. 3) applies to it; for R, G or B it does not.
+    min_snr: a step whose optical change is not larger than `min_snr` times the
+        sample-to-sample noise has no response time, τ or η (NaN, with `tau_note`).
+
+    Charge: Q_C over the whole step and Q95_C up to t95, by `charge_between` (the
+    current at a switch is held from the first sample inside the step). If the
+    current record does not cover the interval, they are NaN and `Q_note` says why.
     """
     t_opt, sig = np.asarray(t_opt, float), np.asarray(signal, float)
     sw = np.asarray(switches, float)
     last = end_time if end_time is not None else float(t_opt[-1])
     bounds = list(zip(sw, [*sw[1:], last], strict=True))
+    has_ec = t_ec is not None and I is not None
+    if has_ec:
+        te_arr, I_arr = np.asarray(t_ec, float), np.asarray(I, float)
     rows = []
     for n, (ts, te) in enumerate(bounds):
         m = (t_opt >= ts) & (t_opt <= te)
@@ -151,63 +264,89 @@ def step_response(
         n_end = max(int(plateau_fraction * yy.size), 2)
         y_end = float(np.mean(yy[-n_end:]))
         change = y_end - y0
+        # A change lost in the noise has no time scale: τ, t_x and η are undefined.
+        resolved = bool(change != 0 and abs(change) > min_snr * _noise_sd(yy))
+        colouring = change < 0
         row = {
             "step": n + 1,
             "t_switch_s": ts,
             "duration_s": te - ts,
-            "process": "colouring" if change < 0 else "bleaching",
+            "process": "colouring" if colouring else "bleaching",
             "signal_start": y0,
             "signal_end": y_end,
-            "t50_s": _time_to(tt, yy, y0, y_end, 0.50) - ts,
-            "t90_s": _time_to(tt, yy, y0, y_end, 0.90) - ts,
-            "t95_s": _time_to(tt, yy, y0, y_end, 0.95) - ts,
+            "change_resolved": resolved,
         }
+        for x in (50, 90, 95):
+            row[f"t{x}_s"] = _time_to(tt, yy, y0, y_end, x / 100) - ts if resolved else np.nan
         # The 95 % point is unreliable when the plateau has not been reached: flag it.
         row["plateau_reached"] = bool(np.isfinite(row["t95_s"]) and row["t95_s"] < 0.8 * (te - ts))
-        try:
-            p, _ = optimize.curve_fit(
-                lambda x, r_inf, r0, tau, ts=ts: _first_order(x, r_inf, r0, tau, ts),
-                tt,
-                yy,
-                p0=(
-                    y_end,
-                    y0,
-                    max(row["t50_s"], 1e-3) / np.log(2)
-                    if np.isfinite(row["t50_s"])
-                    else 0.2 * (te - ts),
-                ),
-                maxfev=5000,
-            )
-            fit = _first_order(tt, *p, ts)
-            row["tau_s"] = float(p[2])
-            row["tau_fit_r2"] = float(1 - np.sum((yy - fit) ** 2) / np.sum((yy - np.mean(yy)) ** 2))
-        except (RuntimeError, ValueError):
-            row["tau_s"], row["tau_fit_r2"] = np.nan, np.nan
-        if t_ec is not None and I is not None:
-            te_arr, I_arr = np.asarray(t_ec, float), np.asarray(I, float)
-            me = (te_arr >= ts) & (te_arr <= te)
-            if me.sum() >= 2:
-                q = np.concatenate(
-                    [[0.0], np.cumsum(0.5 * (I_arr[me][1:] + I_arr[me][:-1]) * np.diff(te_arr[me]))]
-                )
-                row["Q_C"] = float(q[-1])
-                t95 = row["t95_s"] + ts
-                if np.isfinite(t95):
-                    row["Q95_C"] = float(np.interp(t95, te_arr[me], q))
-                if area_cm2:
-                    row["q_C_cm2"] = row["Q_C"] / area_cm2
+        row["tau_s"], row["tau_fit_r2"], row["tau_note"] = _fit_tau(tt, yy, ts, te, y0, y_end, row)
+        # ΔOD between the switch and the reflectance actually reached at t95, oriented
+        # bleached over coloured for both processes.
+        t95 = ts + row["t95_s"]
+        row["dOD95"] = np.nan
+        if np.isfinite(t95):
+            r95 = float(np.interp(t95, tt, yy))
+            rb, rc = (y0, r95) if colouring else (r95, y0)
+            if rb > 0 and rc > 0:
+                row["dOD95"] = float(np.log10(rb / rc))
+        if has_ec:
+            row["Q_C"], row["Q_note"] = charge_between(te_arr, I_arr, ts, te, end="hold")
+            row["Q95_C"] = np.nan
+            if np.isfinite(t95) and np.isfinite(row["Q_C"]):
+                row["Q95_C"], _ = charge_between(te_arr, I_arr, ts, t95, end="interp")
+            if area_cm2:
+                row["q_C_cm2"] = row["Q_C"] / area_cm2
+                q95 = abs(row["Q95_C"]) / area_cm2
+                row["eta_cm2_C"] = row["dOD95"] / q95 if q95 > 0 else np.nan
         rows.append(row)
     df = pd.DataFrame(rows)
-    return _pair_steps(df, area_cm2)
+    return _pair_steps(df, luminance)
 
 
-def _pair_steps(df: pd.DataFrame, area_cm2: float | None) -> pd.DataFrame:
-    """Add CR, ΔOD and η to each colouring step, using the bleached level before it."""
+def _fit_tau(tt, yy, ts, te, y0, y_end, row) -> tuple[float, float, str]:
+    """(τ, R², note) of a first-order fit to one step; NaN and a reason when undefined.
+
+    τ is constrained positive, and rejected when longer than the step: then less than
+    63 % of the change happens inside it and τ is an extrapolation.
+    """
+    if not row["change_resolved"]:
+        return np.nan, np.nan, "change not resolved from the noise"
+    dur = te - ts
+    tau_min = 1e-6 * dur
+    tau0 = max(row["t50_s"], 1e-3) / np.log(2) if np.isfinite(row["t50_s"]) else 0.2 * dur
+    try:
+        p, _ = optimize.curve_fit(
+            lambda x, r_inf, r0, tau: _first_order(x, r_inf, r0, tau, ts),
+            tt,
+            yy,
+            p0=(y_end, y0, max(tau0, 2 * tau_min)),
+            bounds=([-np.inf, -np.inf, tau_min], [np.inf, np.inf, np.inf]),
+            max_nfev=5000,
+        )
+    except (RuntimeError, ValueError):
+        return np.nan, np.nan, "fit failed"
+    tau = float(p[2])
+    if not np.isfinite(tau) or tau <= 1.01 * tau_min:
+        return np.nan, np.nan, "fit failed (τ at its lower bound)"
+    if tau > dur:
+        return np.nan, np.nan, "τ longer than the step"
+    fit = _first_order(tt, *p, ts)
+    r2 = float(1 - np.sum((yy - fit) ** 2) / np.sum((yy - np.mean(yy)) ** 2))
+    return tau, r2, ""
+
+
+def _pair_steps(df: pd.DataFrame, luminance: bool = False) -> pd.DataFrame:
+    """Add CR, ΔOD and the offset ratios to each colouring step.
+
+    The bleached level is the step's start and the coloured one its end. CR_offset_dir
+    is (R_bleached + 0.05) / (R_coloured + 0.05) for any channel, directional; CR_wcag
+    is the WCAG contrast (eq. 3), filled only when the signal is luminance.
+    """
     if df.empty:
         return df
-    df["CR"] = np.nan
-    df["dOD"] = np.nan
-    df["CR_wcag"] = np.nan
+    for c in ("CR", "dOD", "CR_offset_dir", "CR_wcag"):
+        df[c] = np.nan
     for k in df.index:
         if df.at[k, "process"] != "colouring":
             continue
@@ -215,17 +354,22 @@ def _pair_steps(df: pd.DataFrame, area_cm2: float | None) -> pd.DataFrame:
         if rb > 0 and rc > 0:
             df.at[k, "CR"] = rb / rc
             df.at[k, "dOD"] = np.log10(rb / rc)
-            # Eq. 3 (WCAG), meaningful for Y on a 0-1 scale: the 0.05 stands for flare.
-            df.at[k, "CR_wcag"] = (rb + 0.05) / (rc + 0.05)
-            if area_cm2 and "Q95_C" in df and np.isfinite(df.at[k, "Q95_C"]):
-                # 95 % of the optical change over the charge passed to reach it.
-                df.at[k, "eta_cm2_C"] = 0.95 * df.at[k, "dOD"] / abs(df.at[k, "Q95_C"] / area_cm2)
+            df.at[k, "CR_offset_dir"] = (rb + 0.05) / (rc + 0.05)
+            if luminance:
+                df.at[k, "CR_wcag"] = float(wcag_contrast(rb, rc))
     return df
 
 
 def summarise(steps: pd.DataFrame) -> pd.DataFrame:
-    """Mean ± SD of the figures of merit, by process (colouring / bleaching)."""
-    cols = [c for c in ("CR", "dOD", "t90_s", "t95_s", "tau_s", "eta_cm2_C", "Q_C") if c in steps]
+    """Mean ± SD of the figures of merit, by process (colouring / bleaching).
+
+    NaN values (unresolved changes, failed fits, uncovered charge) are left out.
+    """
+    cols = [
+        c
+        for c in ("CR", "dOD", "dOD95", "t90_s", "t95_s", "tau_s", "eta_cm2_C", "Q_C")
+        if c in steps
+    ]
     g = steps.groupby("process")[cols]
     out = g.mean().add_suffix("_mean").join(g.std().add_suffix("_sd"))
     out["n_steps"] = steps.groupby("process").size()
@@ -254,12 +398,14 @@ def optical_derivative(t, signal, smooth_pts: int = 5):
 SUMMARY_QUANTITIES = {
     "CR": ("CR", "", ("colouring",)),
     "CR (WCAG, eq. 3)": ("CR_wcag", "", ("colouring",)),
+    "CR offset, (Rb + 0.05)/(Rc + 0.05)": ("CR_offset_dir", "", ("colouring",)),
     "ΔOD": ("dOD", "", ("colouring",)),
+    "ΔOD at t95": ("dOD95", "", ("colouring", "bleaching")),
     "t90": ("t90_s", "s", ("colouring", "bleaching")),
     "t95": ("t95_s", "s", ("colouring", "bleaching")),
     "τ (first order)": ("tau_s", "s", ("colouring", "bleaching")),
     "Q": ("Q_C", "C", ("colouring", "bleaching")),
-    "η": ("eta_cm2_C", "cm² C⁻¹", ("colouring",)),
+    "η": ("eta_cm2_C", "cm² C⁻¹", ("colouring", "bleaching")),
 }
 
 
