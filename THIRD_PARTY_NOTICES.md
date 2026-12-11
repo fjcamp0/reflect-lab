@@ -32,3 +32,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Funding logos
+
+The logo strips in `assets/funding/` (Ministerio de Ciencia, Innovación y Universidades, European
+Union, Agencia Estatal de Investigación) come from the Agencia Estatal de Investigación and acknowledge
+funding as its publicity rules require. They are the property of their owners and are **not** covered
+by this repository's licence; see `assets/funding/README.md`.
