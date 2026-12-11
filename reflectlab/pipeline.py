@@ -52,7 +52,10 @@ class Config:
     patches: list[str] = field(default_factory=list)  # checker patch names present
     electrodes: list[str] = field(default_factory=list)  # ROI names to measure
     reference_set: str = next(iter(checker.REFERENCE_SETS))
-    custom_Y: list[float] | None = None  # overrides the set's Y when given
+    custom_Y: list[float] | None = None  # overrides the set's Y when given (older configs)
+    # User-defined tiles, overriding the reference set: [{name, Y, R, G, B}, ...];
+    # R, G, B are optional (all three or none).
+    tiles: list[dict] | None = None
     per_channel_refs: bool = True
     # Tile interpolation by default: on encoded video it gave the most accurate contrast
     # ratio of the checker methods (validated against RAW, reflect-lab_runs/07).
@@ -151,8 +154,45 @@ def extract_stats(cfg: Config, progress=None, max_frames: int | None = None) -> 
     return df
 
 
+CUSTOM_SET = "My own tiles"
+
+
+def validate_tiles(tiles: list[dict]) -> list[str]:
+    """Problems with user-defined tiles, in plain words (empty list = fine)."""
+    errs = []
+    names = [str(t.get("name", "")).strip() for t in tiles]
+    if len(tiles) < 3:
+        errs.append("define at least three tiles (four or more is better)")
+    if any(not n for n in names):
+        errs.append("every tile needs a name")
+    if len(set(names)) != len(names):
+        errs.append("tile names must be unique")
+    if any(n.startswith(CHECK_PREFIX) for n in names):
+        errs.append(f"tile names cannot start with '{CHECK_PREFIX}'")
+    for t in tiles:
+        y = t.get("Y")
+        if y is None or not np.isfinite(float(y)) or not 0 < float(y) <= 1.5:
+            errs.append(f"{t.get('name') or 'a tile'}: Y must be a reflectance between 0 and 1.5")
+        rgb = [t.get(c) for c in "RGB"]
+        given = [v for v in rgb if v is not None and np.isfinite(float(v))]
+        if given and (len(given) != 3 or any(not 0 < float(v) <= 1.5 for v in given)):
+            errs.append(f"{t.get('name') or 'a tile'}: give R, G and B all three (0-1.5), or none")
+    return errs
+
+
 def reference_checker(cfg: Config) -> checker.Checker:
-    """The checker of the configuration, with custom Y applied when given."""
+    """The checker of the configuration: user tiles, or a set with custom Y applied."""
+    if cfg.tiles:
+        errs = validate_tiles(cfg.tiles)
+        if errs:
+            raise ValueError("; ".join(errs))
+        names = [str(t["name"]).strip() for t in cfg.tiles]
+        Y = np.array([float(t["Y"]) for t in cfg.tiles])
+        has_rgb = all(
+            all(t.get(c) is not None and np.isfinite(float(t[c])) for c in "RGB") for t in cfg.tiles
+        )
+        rgb = np.array([[float(t[c]) for c in "RGB"] for t in cfg.tiles]) if has_rgb else None
+        return checker.Checker(names, Y, rgb, "tiles defined by the user")
     ch = checker.REFERENCE_SETS[cfg.reference_set]()
     if cfg.custom_Y:
         ch = checker.Checker(ch.names, np.array(cfg.custom_Y), None, "values typed by the user")

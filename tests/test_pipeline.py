@@ -124,6 +124,7 @@ def test_parallel_extraction_matches_sequential(synthetic_video, monkeypatch):
     from reflectlab import video
 
     monkeypatch.setattr(video, "MIN_SEGMENT", 40)  # several segments, so stitching runs
+    monkeypatch.setattr(video, "SEQUENTIAL_BELOW", 10)  # and really in parallel
     rois = {**PATCHES, "WE": WE}
     for stride in (1, 4):
         src = video.EncodedVideo(synthetic_video, stride=stride)
@@ -132,3 +133,29 @@ def test_parallel_extraction_matches_sequential(synthetic_video, monkeypatch):
         assert len(par) == len(seq) == len(range(0, N, stride))
         assert np.allclose(par.drop(columns="t_s"), seq.drop(columns="t_s"))
         assert np.allclose(par.t_s, seq.t_s)
+
+
+def test_user_defined_tiles(synthetic_video):
+    refs = checker.measured_lego_2x2()
+    names = ["paper", "grey_A", "grey_B", "carbon"]
+    tiles = [
+        {"name": n, "Y": float(y), **dict(zip("RGB", map(float, rgb), strict=True))}
+        for n, y, rgb in zip(names, refs.Y, refs.rgb, strict=True)
+    ]
+    cfg = pipeline.Config(
+        source=str(synthetic_video),
+        fps=FPS,
+        rois={**{n: list(r) for n, r in zip(names, PATCHES.values(), strict=True)}, "WE": list(WE)},
+        patches=names,
+        electrodes=["WE"],
+        tiles=tiles,
+    )
+    back = pipeline.Config.from_yaml(cfg.to_yaml())
+    assert back.tiles == tiles
+    assert pipeline.reference_checker(back).names == names
+    stats = pipeline.extract_stats(back, max_frames=20)
+    refl = pipeline.reflectance(stats, pipeline.calibrate(stats, back), back)
+    assert abs(refl.WE_RG.iloc[0] - R_BLEACHED) < 0.01
+    bad = [*tiles[:2], {"name": "grey_A", "Y": 2.0}]
+    errs = pipeline.validate_tiles(bad)
+    assert any("unique" in e for e in errs) and any("between 0 and 1.5" in e for e in errs)

@@ -239,7 +239,11 @@ with tabs[1]:
         st.info("Choose a recording in tab 1 first.")
     else:
         info = cached_info(cfg.source, cfg.fps)
-        ref_names = checker.REFERENCE_SETS[cfg.reference_set]().names
+        try:
+            ref_names = pipeline.reference_checker(cfg).names
+        except ValueError:
+            ref_names = checker.REFERENCE_SETS[cfg.reference_set]().names
+        st.caption("Tile names come from tab 3 (Checker), where you can define your own tiles.")
         left, right = st.columns([1, 2])
         with left:
             ss.preview_k = st.slider(
@@ -328,20 +332,64 @@ with tabs[1]:
 with tabs[2]:
     c1, c2 = st.columns(2)
     with c1:
-        rs = st.selectbox(
-            "Reference values of the tiles",
-            list(checker.REFERENCE_SETS),
-            index=list(checker.REFERENCE_SETS).index(cfg.reference_set),
-        )
-        if rs != cfg.reference_set:
-            cfg.reference_set, cfg.custom_Y = rs, None
-            invalidate()
-        ch = checker.REFERENCE_SETS[cfg.reference_set]()
-        st.caption(ch.source)
-        ref_tab = pd.DataFrame({"tile": ch.names, "Y": ch.Y})
-        if ch.rgb is not None:
-            ref_tab[["R", "G", "B"]] = ch.rgb
-        st.dataframe(ref_tab.round(4), hide_index=True)
+        sets = [*checker.REFERENCE_SETS, pipeline.CUSTOM_SET]
+        current = pipeline.CUSTOM_SET if cfg.tiles else cfg.reference_set
+        rs = st.selectbox("Reference values of the tiles", sets, index=sets.index(current))
+        if rs == pipeline.CUSTOM_SET:
+            if not cfg.tiles:  # start from the set shown before, so there is something to edit
+                base = checker.REFERENCE_SETS[cfg.reference_set]()
+                cfg.tiles = [
+                    {
+                        "name": n,
+                        "Y": float(y),
+                        **(
+                            {c: float(v) for c, v in zip("RGB", base.rgb[i], strict=True)}
+                            if base.rgb is not None
+                            else {"R": None, "G": None, "B": None}
+                        ),
+                    }
+                    for i, (n, y) in enumerate(zip(base.names, base.Y, strict=True))
+                ]
+                invalidate()
+            st.caption(
+                "Name each tile and give its reflectance (0-1; Y, and optionally R, G, B per "
+                "channel). Add or delete rows freely. Measured values (integrating sphere, "
+                "spectrophotometer) are best; any grey patch of known reflectance will do."
+            )
+            edited = st.data_editor(
+                pd.DataFrame(cfg.tiles, columns=["name", "Y", "R", "G", "B"]),
+                num_rows="dynamic",
+                hide_index=True,
+                key="tiles_editor",
+                column_config={
+                    c: st.column_config.NumberColumn(c, format="%.4f", min_value=0.0, max_value=1.5)
+                    for c in ("Y", "R", "G", "B")
+                },
+            )
+            rows = [
+                {k: (None if isinstance(v, float) and np.isnan(v) else v) for k, v in r.items()}
+                for r in edited.to_dict("records")
+                if str(r.get("name") or "").strip()
+            ]
+            if rows != cfg.tiles:
+                cfg.tiles = rows
+                invalidate()
+            for err in pipeline.validate_tiles(cfg.tiles):
+                st.error(err)
+            if st.button("Reset to the measured LEGO tiles"):
+                cfg.tiles, cfg.reference_set = None, next(iter(checker.REFERENCE_SETS))
+                invalidate()
+                st.rerun()
+        else:
+            if rs != cfg.reference_set or cfg.tiles:
+                cfg.reference_set, cfg.custom_Y, cfg.tiles = rs, None, None
+                invalidate()
+            ch = checker.REFERENCE_SETS[cfg.reference_set]()
+            st.caption(ch.source)
+            ref_tab = pd.DataFrame({"tile": ch.names, "Y": ch.Y})
+            if ch.rgb is not None:
+                ref_tab[["R", "G", "B"]] = ch.rgb
+            st.dataframe(ref_tab.round(4), hide_index=True)
         per = st.checkbox(
             "Use a reference per channel (R, G, B) when the set has one",
             cfg.per_channel_refs,
@@ -539,9 +587,19 @@ with tabs[4]:
                 # Called once per block of frames, from the worker processes' results.
                 bar.progress(min(1.0, (k + 1) / n), text=f"Reading frames… {k + 1}/{n}")
 
-            ss.stats = pipeline.extract_stats(cfg, progress=tick)
+            import time
+            import warnings
+
+            t0 = time.perf_counter()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                ss.stats = pipeline.extract_stats(cfg, progress=tick)
             ss.stats_key = stats_key()
             bar.empty()
+            fell_back = any("sequentially" in str(w.message) for w in caught)
+            ss.read_note = f"{len(ss.stats)} frames read in {time.perf_counter() - t0:.0f} s" + (
+                " (one process: parallel reading was not available)" if fell_back else ""
+            )
         ss.cal = pipeline.calibrate(ss.stats, cfg)
         ss.refl = pipeline.reflectance(ss.stats, ss.cal, cfg)
         ss.steps = None
@@ -549,6 +607,8 @@ with tabs[4]:
     if ss.refl is not None:
         refl, cal, e = ss.refl, ss.cal, ss.echem
         f = cal.fit
+        if ss.get("read_note"):
+            st.caption(ss.read_note)
         st.markdown(
             f"**Curve: {f.model}**"
             + (f", γ = {f.gamma:.2f}" if f.a is not None else "")

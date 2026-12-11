@@ -27,6 +27,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import warnings
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -377,6 +378,8 @@ def _video_task(path: str, start: int, stop: int | None, rois) -> list[dict]:
 SEEK_OVERLAP = 20
 # Shortest video segment given to one process: each segment first decodes back to a keyframe.
 MIN_SEGMENT = 300
+# Jobs with this many frames or fewer are read in this process.
+SEQUENTIAL_BELOW = 120
 SEEK_SEARCH = 4
 
 
@@ -458,25 +461,44 @@ def extract(
             begin = max(0, a - SEEK_OVERLAP) if i else 0
             # Every frame is read (decoding dominates); the stride is applied afterwards.
             tasks.append((_video_task, (path, begin, last, rects), len(range(a, b, stride)), a))
+    total = sum(t[2] for t in tasks)
     results, done = [], 0
-    if workers == 1 or len(tasks) == 1:
+
+    def run_here():
+        nonlocal done
         for task in tasks:
-            fn, args, n_frames = task[:3]
-            results.append((task[3] if len(task) > 3 else 0, fn(*args)))
-            done += n_frames
+            results.append((task[3] if len(task) > 3 else 0, task[0](*task[1])))
+            done += task[2]
             if progress is not None:
                 progress(done - 1)
+
+    # Starting processes costs about a second each on Windows: not worth it for a few frames.
+    if workers == 1 or len(tasks) == 1 or total <= SEQUENTIAL_BELOW:
+        run_here()
     else:
         from concurrent.futures import ProcessPoolExecutor, as_completed
+        from concurrent.futures.process import BrokenProcessPool
 
-        with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-            futs = {pool.submit(t[0], *t[1]): t for t in tasks}
-            for f in as_completed(futs):
-                t = futs[f]
-                results.append((t[3] if len(t) > 3 else 0, f.result()))
-                done += t[2]
-                if progress is not None:
-                    progress(done - 1)
+        try:
+            with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+                futs = {pool.submit(t[0], *t[1]): t for t in tasks}
+                for f in as_completed(futs):
+                    t = futs[f]
+                    results.append((t[3] if len(t) > 3 else 0, f.result()))
+                    done += t[2]
+                    if progress is not None:
+                        progress(done - 1)
+        except (BrokenProcessPool, OSError) as exc:
+            # Worker processes cannot start in some contexts (Windows, code run from stdin
+            # or an interactive session without a main module): read in this process.
+            warnings.warn(
+                f"parallel frame reading unavailable ({exc!r}); reading sequentially",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            results.clear()
+            done = 0
+            run_here()
     if isinstance(source, RawSequence):
         rows = [r for _, rs in results for r in rs]
     else:
