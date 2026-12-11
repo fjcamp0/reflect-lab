@@ -12,6 +12,7 @@ shows results.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -70,6 +71,35 @@ def stats_key() -> tuple:
 def invalidate():
     """Drop results that no longer match the configuration."""
     ss.cal = ss.refl = ss.steps = None
+    ss.preview_cal = ss.preview_checks = None
+    ss.two = None
+
+
+# Settings that only concern the electrochemical record: changing them must not throw
+# away optical results (calibration preview, two-state comparison).
+ECHEM_FIELDS = {
+    "echem_path", "current_unit", "current_unit_force", "technique", "pssession_measurement",
+    "pssession_scans", "area_cm2", "scan_rate_V_s", "clock", "clock_offset_s",
+}  # fmt: skip
+
+
+def snapshot(optical_only: bool = False) -> str:
+    """The configuration as YAML text: the key a result is stored under (audit #7).
+
+    A result is shown and exported only while the configuration still equals the one it
+    was computed from, whichever widget or file changed it.
+    """
+    c = cfg
+    if optical_only:
+        c = pipeline.Config(**{k: v for k, v in asdict(cfg).items() if k not in ECHEM_FIELDS})
+    return c.to_yaml()
+
+
+def fresh(key: str, current: str):
+    """ss[key] if it was computed under `current`, else None (and it is dropped)."""
+    if ss.get(key) is not None and ss.get(f"{key}_snapshot") != current:
+        ss[key] = None
+    return ss.get(key)
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -198,6 +228,9 @@ with tabs[0]:
     path = path.strip().strip('"')
     if path != cfg.source:
         cfg.source = path
+        # A frame rate given for one source does not carry to another (audit #8): a RAW
+        # sequence's rate would otherwise rescale the clock of an MP4 chosen after it.
+        cfg.fps = None
         invalidate()
     info = None
     if cfg.source:
@@ -254,6 +287,18 @@ with tabs[0]:
                         f"{label} · {info['frames']} frames · {info['fps']:.3f} frames/s · "
                         f"{info['width']} × {info['height']} px"
                     )
+                    if kind == "video":
+                        if cfg.fps:
+                            st.warning(
+                                f"The analysis runs on {cfg.fps:g} frames/s, set in the "
+                                f"configuration, not on the file's {info['fps']:.3f}."
+                            )
+                            if st.button("Use the file's frame rate"):
+                                cfg.fps = None
+                                invalidate()
+                                st.rerun()
+                        else:
+                            st.caption(f"Analysis clock: the file's {info['fps']:.3f} frames/s.")
                 if kind in ("video", "image"):
                     st.info(
                         "Encoded video: the app writes a transfer curve (gamma) into every "
@@ -494,7 +539,10 @@ with tabs[2]:
             st_first = pipeline.extract_stats(sub, max_frames=cfg.calib_frames)
             ss.preview_cal = pipeline.calibrate(st_first, sub)
             ss.preview_checks = pipeline.check_tiles(st_first, ss.preview_cal, sub)
-    cal = ss.get("preview_cal")
+            ss.preview_cal_snapshot = snapshot(optical_only=True)
+    cal = fresh("preview_cal", snapshot(optical_only=True))
+    if cal is None:
+        ss.preview_checks = None
     if cal is not None:
         rows = [
             {
@@ -566,7 +614,11 @@ with tabs[3]:
         help="auto: the file's own metadata, else the shape of the potential "
         "(held between steps: CA; swept at a steady rate: CV).",
     )
-    upe = st.file_uploader("Electrochemical file", type=["pssession", "csv", "txt", "dat"])
+    upe = st.file_uploader(
+        "Electrochemical file",
+        type=["pssession", "csv", "txt", "dat"],
+        key=f"echem_up_{ss.get('echem_up_n', 0)}",
+    )
     if upe is not None and upe.name.lower().endswith(".pssession"):
         import tempfile
 
@@ -596,14 +648,38 @@ with tabs[3]:
             )
             cfg.pssession_measurement = k
             cfg.pssession_scans = None if sorted(chosen) == sorted(have) else sorted(chosen)
-    if upe is not None and ss.echem_name != upe.name:
-        try:
-            ss.echem = pipeline.load_echem(cfg, upe.getvalue(), upe.name)
-            ss.echem_name = upe.name
-            cfg.echem_path = None
-            ss.steps = None
-        except (ValueError, KeyError) as exc:
-            st.error(f"Could not read {upe.name}: {exc}")
+    # Parse again whenever the file's content or any reading setting changes (audit #5),
+    # not only when the name does; a path from the configuration is loaded too.
+    reading = (
+        cfg.current_unit, cfg.current_unit_force, cfg.technique, cfg.scan_rate_V_s,
+        cfg.pssession_measurement, tuple(cfg.pssession_scans or ()),
+    )  # fmt: skip
+    if upe is not None:
+        import hashlib
+
+        key = ("upload", hashlib.sha256(upe.getvalue()).hexdigest(), *reading)
+        source_name = upe.name
+        cfg.echem_path = None  # the upload replaces a path from the configuration
+    elif cfg.echem_path:
+        p_e = Path(cfg.echem_path)
+        stamp = (p_e.stat().st_mtime_ns, p_e.stat().st_size) if p_e.exists() else None
+        key = ("path", str(p_e), stamp, *reading)
+        source_name = p_e.name
+    else:
+        key = None
+    if key != ss.get("echem_key"):
+        ss.echem = ss.echem_name = None
+        ss.steps = None
+        ss.echem_key = key
+        if key is not None:
+            try:
+                if upe is not None:
+                    ss.echem = pipeline.load_echem(cfg, upe.getvalue(), upe.name)
+                else:
+                    ss.echem = pipeline.load_echem(cfg)
+                ss.echem_name = source_name
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(f"Could not read {source_name}: {exc}")
     e = ss.echem
     if e is not None:
         st.success(
@@ -653,8 +729,13 @@ with tabs[3]:
         ax.set_ylabel("I / mA")
         fig.tight_layout()
         st.pyplot(fig)
+        if upe is None and cfg.echem_path:
+            st.caption(f"Loaded from the configuration: {cfg.echem_path}")
         if st.button("Remove the electrochemical file"):
             ss.echem = ss.echem_name = None
+            cfg.echem_path = None
+            ss.echem_key = None
+            ss.echem_up_n = ss.get("echem_up_n", 0) + 1  # empties the uploader
             st.rerun()
 
 # ─── 5 · Analysis ─────────────────────────────────────────────────────────────
@@ -699,8 +780,11 @@ with tabs[4]:
             )
         ss.cal = pipeline.calibrate(ss.stats, cfg)
         ss.refl = pipeline.reflectance(ss.stats, ss.cal, cfg)
+        ss.refl_snapshot = snapshot(optical_only=True)
         ss.steps = None
 
+    if fresh("refl", snapshot(optical_only=True)) is None:
+        ss.cal = ss.steps = None
     if ss.refl is not None:
         refl, cal, e = ss.refl, ss.cal, ss.echem
         f = cal.fit
@@ -916,12 +1000,23 @@ with tabs[5]:
                 with st.spinner("Reading both states…"):
                     ss.two = pipeline.two_states(cfg, sa, sb, n_avg=int(n_avg))
                 ss.two_labels = (sa.label, sb.label)
+                ss.two_snapshot = snapshot(optical_only=True) + repr((sa, sb, int(n_avg)))
+                ss.two_cfg = cfg.to_yaml()  # what the export must carry
+                ss.two_spec = {
+                    "A": pipeline.state_spec(cfg, sa, int(n_avg)),
+                    "B": pipeline.state_spec(cfg, sb, int(n_avg)),
+                    "monte_carlo": {"draws": 4000, "seed": 0},
+                }
             except (ValueError, OSError) as exc:
                 st.error(str(exc))
                 ss.two = None
 
-    two = ss.get("two")
-    if two is not None and not missing:
+    two = None
+    if not missing:
+        # Shown only while the configuration and both states are those it was computed
+        # from (audit #7).
+        two = fresh("two", snapshot(optical_only=True) + repr((sa, sb, int(n_avg))))
+    if two is not None:
         f = two["calibration"].fit
         st.caption(f"Curve: {f.model}; fitted on the tiles of both states, gains per sample.")
         show_checks(two["checks"])
@@ -964,8 +1059,9 @@ with tabs[5]:
                 "MP4 gave ΔE*ab 51 % higher than its own RAW frames (35 against 23), and CR in "
                 "R 14 % higher; the B channel was wrong. Use RAW for colour differences."
             )
-        man = pipeline.manifest(cfg, two["calibration"], None, None, two["checks"])
-        man["two_states"] = {"A": ss.two_labels[0], "B": ss.two_labels[1]}
+        used = pipeline.Config.from_yaml(ss.two_cfg)  # the snapshot of the computation
+        man = pipeline.manifest(used, two["calibration"], None, None, two["checks"])
+        man["two_states"] = ss.two_spec
         tables = {
             "states": two["states"],
             "differences": two["differences"],
@@ -976,7 +1072,7 @@ with tabs[5]:
         st.download_button(
             "Download the comparison (zip)",
             pipeline.bundle(
-                cfg,
+                used,
                 tables,
                 {"calibration": plots.fig_png(plots.calibration(two["calibration"]))},
                 man,

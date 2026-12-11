@@ -661,6 +661,28 @@ class State:
     path: str | None = None  # a photo instead of a frame
 
 
+def state_spec(cfg: Config, state: State, n_avg: int) -> dict:
+    """Everything needed to repeat the reading of one state (audit #27).
+
+    A frame state records its frame, the averaging window and the recording's
+    fingerprint; a photo state records the photo's own path and fingerprint, not the
+    main recording's.
+    """
+    spec: dict = {"label": state.label}
+    if state.path:
+        spec.update(kind="photo", path=str(state.path), file=file_fingerprint(Path(state.path)))
+    else:
+        spec.update(
+            kind="frame",
+            frame=int(state.frame),
+            window=[max(0, int(state.frame) - n_avg), int(state.frame) + n_avg],
+            n_avg=int(n_avg),
+            source=cfg.source,
+            file=file_fingerprint(Path(cfg.source)),
+        )
+    return spec
+
+
 def state_samples(cfg: Config, state: State, n_avg: int = 3) -> pd.DataFrame:
     """Samples of one state: neighbouring frames, or the sub-blocks of a photo.
 
