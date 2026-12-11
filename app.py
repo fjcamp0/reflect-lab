@@ -1025,7 +1025,10 @@ with tabs[5]:
         two = fresh("two", snapshot(optical_only=True) + repr((sa, sb, int(n_avg))))
     if two is not None:
         f = two["calibration"].fit
-        st.caption(f"Curve: {f.model}; fitted on the tiles of both states, gains per sample.")
+        kinds = ", ".join(f"{k}: {v}" for k, v in two["kinds"].items())
+        st.caption(f"Curve: {f.model}; calibration: {two['calibration_mode']} ({kinds}).")
+        for w in two["warnings"]:
+            st.warning(w)
         show_checks(two["checks"])
         stt = two["states"].copy()
         stt["value ± SD"] = [merit.fmt_pm(v, e) for v, e in zip(stt.value, stt.sd, strict=True)]
@@ -1081,7 +1084,10 @@ with tabs[5]:
             pipeline.bundle(
                 used,
                 tables,
-                {"calibration": plots.fig_png(plots.calibration(two["calibration"]))},
+                {
+                    f"calibration_{k}".replace(" ", "_"): plots.fig_png(plots.calibration(c))
+                    for k, c in two["calibrations"].items()
+                },
                 man,
             ),
             "reflectlab_two_states.zip",

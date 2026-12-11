@@ -103,8 +103,13 @@ Compares two states, for example oxidised (A, bleached) and reduced (B, coloured
 
 Gives the reflectance of each state (R, G, B, Y, L\*, a\*, b\*) and the differences: CR per
 channel and in Y, CR by WCAG (in Y, lighter over darker), ΔOD, ΔL\*, Δa\*, Δb\*, ΔE\*ab and ΔE00, each with its
-uncertainty and 95 % interval. The curve is fitted on the tiles of both states and the gains
-per sample, so two photos with different exposure remain comparable.
+uncertainty and 95 % interval. Each state is calibrated on its own tiles, with the decoding
+its own source needs (a RAW photo linear, a JPEG or a video frame through the curve), so two
+photos at different exposures, or a RAW and a JPEG, remain comparable. If one state's tiles
+cannot be fitted, both share one curve with a gain per sample, and the app says so. An
+electrode darker than the darkest tile or brighter than the brightest in either state is
+flagged: its reflectance there is extrapolated, and less certain. In a photo the sub-blocks
+are weighted by their area, and `n_samples` is their effective number.
 
 ## Figures of merit
 
@@ -122,7 +127,8 @@ per sample, so two photos with different exposure remain comparable.
 
 **Uncertainties.** In the analysis: mean ± SD over the repeated steps, and the 95 % confidence
 interval of the mean by Student's t, shown from three steps on. In two states: the scatter of
-each state's samples propagated by Monte Carlo. Neither includes the calibration error, which
+each state's samples propagated by Monte Carlo, drawing whole R, G, B vectors with their
+covariance, so correlated (achromatic) fluctuations stay correlated. Neither includes the calibration error, which
 shifts all values alike.
 
 ## The check tile
@@ -196,8 +202,10 @@ The results zip holds:
 | `config.yaml` | the configuration, to repeat the run |
 | `manifest.yaml` | inputs fingerprinted (SHA-256; first and last 8 MiB for large videos), curve and parameters used, check-tile deviations, clock offset |
 
-The two-state zip holds `states.csv`, `differences.csv`, `samples.csv`, the calibration figure,
-`config.yaml` and `manifest.yaml`.
+The two-state zip holds `states.csv`, `differences.csv`, `samples.csv`, one calibration figure
+per state, `config.yaml` (the configuration the comparison was computed with) and
+`manifest.yaml`, which records both states in full: frame and averaging window, or photo path,
+each with its file fingerprint, and the Monte Carlo draws and seed.
 
 ## Good practice and limits
 

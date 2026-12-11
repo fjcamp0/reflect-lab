@@ -280,3 +280,107 @@ def test_06_extract_stats_carries_histograms_and_decodes(tmp_path):
     R = pipeline.reflectance(stats, _cal_bt1886(len(stats)), cfg)
     want = 0.5 * transfer.decode_standard(np.array([200 / 255]), "bt1886")[0]
     assert np.allclose(R["WE_RG"], want, rtol=1e-9)
+
+
+# ─── A5 · two states ──────────────────────────────────────────────────────────
+
+TILE_NAMES = ["white", "medium_stone_grey", "dark_stone_grey", "black"]
+TILE_BOXES = [(10, 10, 30, 30), (50, 10, 30, 30), (90, 10, 30, 30), (130, 10, 30, 30)]
+WE_BOX = (60, 60, 40, 40)
+
+
+def _photo(path, exposure, r_we, encode=transfer.srgb_encode):
+    """16-bit TIFF of the LEGO tiles and an electrode, through a known camera curve."""
+    import tifffile
+
+    cfg = pipeline.Config(patches=TILE_NAMES)
+    ch = pipeline.reference_checker(cfg)
+    refs = ch.reference(True)[[ch.names.index(n) for n in TILE_NAMES]]
+    img = np.full((120, 170, 3), 0.3)
+    for (x, y, w, h), r in zip(TILE_BOXES, refs, strict=True):
+        img[y : y + h, x : x + w] = r
+    x, y, w, h = WE_BOX
+    img[y : y + h, x : x + w] = r_we
+    codes = np.round(65535 * encode(np.clip(exposure * img, 0, 1))).astype(np.uint16)
+    tifffile.imwrite(str(path), codes, photometric="rgb")
+    return str(path)
+
+
+def _two_photo_cfg(source=""):
+    return pipeline.Config(
+        source=source,
+        rois={
+            **{n: list(b) for n, b in zip(TILE_NAMES, TILE_BOXES, strict=True)},
+            "WE": list(WE_BOX),
+        },
+        patches=TILE_NAMES,
+        electrodes=["WE"],
+    )
+
+
+def _cr(res, ch="G"):
+    return res["differences"].set_index(["quantity", "channel"]).loc[("CR", ch), "value"]
+
+
+def test_13_states_at_different_exposures(tmp_path):
+    """#13: exposures 0.9 and 0.05, true CR 2.5; the shared interpolated curve gave 2.66."""
+    a = _photo(tmp_path / "a.tif", 0.9, 0.5)
+    b = _photo(tmp_path / "b.tif", 0.05, 0.2)
+    res = pipeline.two_states(
+        _two_photo_cfg(a), pipeline.State("A", path=a), pipeline.State("B", path=b)
+    )
+    assert _cr(res) == pytest.approx(2.5, rel=0.01)
+
+
+def test_14_decoder_follows_each_state_not_the_main_source(tmp_path):
+    """#14: a RAW main source forced linear calibration of two encoded photos."""
+    a = _photo(tmp_path / "a.tif", 0.8, 0.5)
+    b = _photo(tmp_path / "b.tif", 0.8, 0.2)
+    raw_dir = tmp_path / "raw_frames"
+    raw_dir.mkdir()
+    cfg = _two_photo_cfg(str(raw_dir))
+    cfg.model = "srgb"
+    assert pipeline.source_kind(raw_dir) == "raw"
+    res = pipeline.two_states(cfg, pipeline.State("A", path=a), pipeline.State("B", path=b))
+    assert _cr(res) == pytest.approx(2.5, rel=0.01)
+
+
+def test_15_monte_carlo_keeps_rgb_correlation():
+    """#15: perfectly correlated RGB scatter: measured SD of Y 0.0331, propagated 0.0244."""
+    rng = np.random.default_rng(1)
+    k = rng.normal(0, 0.03, 200)
+    A = np.column_stack([0.5 + k, 0.5 + k, 0.5 + k])
+    d = pipeline.draw_state(A, np.ones(len(A)), 20000, np.random.default_rng(0))
+    from reflectlab import colour
+
+    measured = colour.luminance(A).std(ddof=1)
+    assert colour.luminance(d).std() == pytest.approx(measured, rel=0.03)
+
+
+def test_23_sub_blocks_are_area_weighted(tmp_path):
+    """#23: a 5 × 4 ROI with only its last column white had mean 0.125, not 0.2."""
+    from PIL import Image
+
+    from reflectlab import stills
+
+    img = np.zeros((10, 10, 3), np.uint8)
+    img[2:6, 6] = 255  # last column of the ROI (x 2..6, y 2..5)
+    p = tmp_path / "p.png"
+    Image.fromarray(img).save(p)
+    rows = pd.DataFrame(stills.roi_samples(p, {"WE": (2, 2, 5, 4)}))
+    w = rows["WE_npx"].to_numpy()
+    assert np.isclose(np.sum(w * rows["WE_R"]) / w.sum(), 0.2)
+    assert w.sum() == 20
+
+
+def test_23_small_roi_gives_no_duplicated_blocks(tmp_path):
+    from PIL import Image
+
+    from reflectlab import stills
+
+    p = tmp_path / "p.png"
+    Image.fromarray(np.zeros((10, 10, 3), np.uint8)).save(p)
+    rows = pd.DataFrame(stills.roi_samples(p, {"WE": (2, 2, 2, 3)}))
+    blocks = rows["WE_npx"].dropna()
+    assert blocks.sum() == 6  # every pixel once, none twice
+    assert pipeline.effective_n(blocks.to_numpy()) <= 6

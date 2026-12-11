@@ -401,11 +401,17 @@ def decoded_mean(stats: pd.DataFrame, name: str, fit: transfer.TransferFit) -> n
     """
     col = f"{name}{video.HIST}"
     V = stats[[f"{name}_{c}" for c in "RGB"]].to_numpy(float)
-    if col not in stats or stats[col].isna().any():
-        return fit.decode(V)
-    H = np.stack(stats[col].to_numpy()).astype(float)  # (n, 3, 256)
-    lut = fit.decode(np.repeat((np.arange(256) / 255.0)[:, None], 3, axis=1))  # (256, 3)
-    return np.einsum("ncb,bc->nc", H, lut) / H.sum(axis=2)
+    ok = np.isfinite(V).all(axis=1)
+    out = np.full(V.shape, np.nan)
+    out[ok] = fit.decode(V[ok])
+    if col not in stats:
+        return out
+    has = np.array([isinstance(h, np.ndarray) for h in stats[col]])
+    if has.any():
+        H = np.stack(stats[col].to_numpy()[has]).astype(float)  # (n, 3, 256)
+        lut = fit.decode(np.repeat((np.arange(256) / 255.0)[:, None], 3, axis=1))  # (256, 3)
+        out[has] = np.einsum("ncb,bc->nc", H, lut) / H.sum(axis=2)
+    return out
 
 
 def reflectance(stats: pd.DataFrame, cal: Calibration, cfg: Config) -> pd.DataFrame:
@@ -721,7 +727,8 @@ def state_samples(cfg: Config, state: State, n_avg: int = 3) -> pd.DataFrame:
     """
     rois = {k: tuple(int(v) for v in r) for k, r in cfg.rois.items()}
     if state.path:
-        df = pd.DataFrame(stills.roi_samples(state.path, rois))
+        tiles = [k for k in rois if k not in cfg.electrodes]
+        df = pd.DataFrame(stills.roi_samples(state.path, rois, whole=tiles, hist=cfg.electrodes))
         df["sample"] = "sub-block"
         return df
     if state.frame is None:
@@ -767,38 +774,156 @@ def state_samples(cfg: Config, state: State, n_avg: int = 3) -> pd.DataFrame:
     return df
 
 
+def effective_n(w) -> float:
+    """Kish's effective sample size of weights w: (Σw)² / Σw²."""
+    w = np.asarray(w, float)
+    return float(w.sum() ** 2 / np.sum(w**2)) if w.size and np.sum(w**2) > 0 else 0.0
+
+
+def weighted_mean_cov(X: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Weighted mean and covariance (reliability weights) of samples X (n, 3)."""
+    w = np.asarray(w, float)
+    m = w @ X / w.sum()
+    v1, v2 = w.sum(), np.sum(w**2)
+    if len(X) < 2 or v1 * v1 - v2 <= 0:
+        return m, np.zeros((X.shape[1], X.shape[1]))
+    D = X - m
+    return m, (D * w[:, None]).T @ D / (v1 - v2 / v1)
+
+
+def draw_state(X: np.ndarray, w: np.ndarray, draws: int, rng) -> np.ndarray:
+    """Monte Carlo draws of one state's RGB reflectance, (draws, 3).
+
+    Whole RGB vectors are drawn from a normal with the samples' weighted mean and their
+    full covariance (audit #15): drawing R, G and B independently threw away the
+    correlation of frame-to-frame or spot-to-spot fluctuations, which are mostly
+    achromatic, and so misstated Y and invented chromatic scatter.
+    """
+    m, C = weighted_mean_cov(X, w)
+    d = rng.multivariate_normal(m, C, size=draws, method="eigh")
+    return np.clip(d, 1e-6, None)
+
+
+def state_kind(cfg: Config, state: State) -> str:
+    """'raw' or 'encoded': how one state's values must be decoded (audit #14)."""
+    if state.path:
+        return "raw" if stills.is_raw(state.path) else "encoded"
+    return "raw" if source_kind(cfg.source) in ("raw", "raw_image") else "encoded"
+
+
+def _tile_range_warnings(stats: pd.DataFrame, cfg: Config, label: str) -> list[str]:
+    """Electrodes whose codes fall outside the tiles' range in a state: extrapolated."""
+    out = []
+    P = _patch_matrix(stats, cfg.patches)  # (n, patch, 3)
+    lo, hi = np.nanmin(P, axis=(0, 1)), np.nanmax(P, axis=(0, 1))
+    for el in cfg.electrodes:
+        V = stats[[f"{el}_{c}" for c in "RGB"]].to_numpy(float)
+        for j, c in enumerate("RGB"):
+            v = V[:, j][np.isfinite(V[:, j])]
+            if v.size and (v.min() < lo[j] or v.max() > hi[j]):
+                out.append(
+                    f"{label}, {el}, channel {c}: the electrode lies outside the tiles' range "
+                    f"({v.min():.3f}–{v.max():.3f} against {lo[j]:.3f}–{hi[j]:.3f}); its "
+                    "reflectance is extrapolated"
+                )
+    return out
+
+
 def two_states(
     cfg: Config, a: State, b: State, n_avg: int = 3, draws: int = 4000, seed: int = 0
 ) -> dict:
     """Compare two states of each electrode: reflectance, CR, ΔOD, CIELAB and ΔE.
 
     A is taken as the bleached (oxidised, for WO3) state and B as the coloured one, so
-    CR = R_A / R_B. The transfer curve is fitted on the tiles of both states together and
-    the gains per sample, so two photos taken with different exposures stay comparable.
+    CR = R_A / R_B.
+
+    Calibration (audit #13, #14): each state is calibrated on its own tiles, with the
+    decoder its own source calls for (RAW linear, encoded through the chosen curve), so
+    two photos at different exposures, or a RAW and a JPEG, each get the curve that
+    holds for them. If a state's own tiles cannot be fitted, both states share one curve
+    fitted on all their tiles, with a gain per sample (the exposure of each state); that
+    needs both states to be of the same kind. Electrodes outside a state's tile range
+    are flagged as extrapolated.
+
     Uncertainties come from the scatter of each state's samples (frame-to-frame noise,
-    or the non-uniformity of the region in a photo), propagated by Monte Carlo with
-    `draws` normal draws per state: they describe one frame or one spot, not the error of
-    the mean, and do not include the calibration error common to both states.
+    or the non-uniformity of the region in a photo, area-weighted), propagated by Monte
+    Carlo with `draws` draws of whole RGB vectors per state (their covariance kept):
+    they describe one frame or one spot, not the error of the mean, and do not include
+    the calibration error. n_samples is the effective number of samples.
     """
     sa, sb = state_samples(cfg, a, n_avg), state_samples(cfg, b, n_avg)
     sa["state"], sb["state"] = a.label, b.label
-    stats = pd.concat([sa, sb], ignore_index=True)
-    c2 = Config(**{**asdict(cfg), "calib_frames": len(stats), "gains_per_frame": True})
-    cal = calibrate(stats, c2)
-    refl = reflectance(stats, cal, c2)
-    refl["state"] = stats["state"].to_numpy()
+    kinds = {a.label: state_kind(cfg, a), b.label: state_kind(cfg, b)}
+    warns: list[str] = []
+    cals, refls, checks = {}, [], []
+    mode = "each state on its own tiles"
+    try:
+        for st, s in ((a, sa), (b, sb)):
+            cs = Config(
+                **{
+                    **asdict(cfg),
+                    "source": st.path or cfg.source,
+                    "calib_frames": len(s),
+                    "gains_per_frame": True,
+                }
+            )
+            cal_s = calibrate(s, cs)
+            cals[st.label] = cal_s
+            r = reflectance(s, cal_s, cs)
+            r["state"] = st.label
+            refls.append(r)
+            if check_regions(cfg):
+                ch = check_tiles(s, cal_s, cs)
+                ch.insert(0, "state", st.label)
+                checks.append(ch)
+            warns += _tile_range_warnings(s, cfg, st.label)
+    except ValueError as exc:
+        if kinds[a.label] != kinds[b.label]:
+            raise ValueError(
+                f"a state could not be calibrated on its own tiles ({exc}), and one RAW and "
+                "one encoded state cannot share a curve"
+            ) from exc
+        mode = "one curve for both states, a gain per sample"
+        warns = [f"own-tile calibration failed ({exc}): {mode}"]
+        stats = pd.concat([sa, sb], ignore_index=True)
+        c2 = Config(
+            **{
+                **asdict(cfg),
+                "source": a.path or cfg.source,
+                "calib_frames": len(stats),
+                "gains_per_frame": True,
+            }
+        )
+        cal = calibrate(stats, c2)
+        cals = {a.label: cal, b.label: cal}
+        r = reflectance(stats, cal, c2)
+        r["state"] = stats["state"].to_numpy()
+        refls = [r]
+        checks = [check_tiles(stats, cal, c2)] if check_regions(cfg) else []
+        for st, s in ((a, sa), (b, sb)):
+            warns += _tile_range_warnings(s, cfg, st.label)
+    refl = pd.concat(refls, ignore_index=True)
+    weights = pd.concat([sa, sb], ignore_index=True)
     rng = np.random.default_rng(seed)
     state_rows, diff_rows = [], []
     for el in cfg.electrodes:
         cols = [f"{el}_R{c}" for c in "RGB"]
-        A = refl.loc[refl.state == a.label, cols].to_numpy()
-        B = refl.loc[refl.state == b.label, cols].to_numpy()
-        mA, mB = A.mean(axis=0), B.mean(axis=0)
-        sA = A.std(axis=0, ddof=1) if len(A) > 1 else np.zeros(3)
-        sB = B.std(axis=0, ddof=1) if len(B) > 1 else np.zeros(3)
-        dA = np.clip(rng.normal(mA, sA, (draws, 3)), 1e-6, None)
-        dB = np.clip(rng.normal(mB, sB, (draws, 3)), 1e-6, None)
-        for lab, m, sd, d, n in ((a.label, mA, sA, dA, len(A)), (b.label, mB, sB, dB, len(B))):
+        wcol = f"{el}_npx"
+        w_all = weights[wcol].to_numpy(float) if wcol in weights else np.ones(len(weights))
+        sel = {}
+        for lab in (a.label, b.label):
+            m = (refl.state == lab).to_numpy()
+            X, w = refl.loc[m, cols].to_numpy(float), w_all[m]
+            ok = np.isfinite(X).all(axis=1) & np.isfinite(w) & (w > 0)
+            sel[lab] = (X[ok], w[ok])
+        (A, wA), (B, wB) = sel[a.label], sel[b.label]
+        (mA, cA), (mB, cB) = weighted_mean_cov(A, wA), weighted_mean_cov(B, wB)
+        sA, sB = np.sqrt(np.diag(cA)), np.sqrt(np.diag(cB))
+        dA, dB = draw_state(A, wA, draws, rng), draw_state(B, wB, draws, rng)
+        for lab, m, sd, d, n in (
+            (a.label, mA, sA, dA, effective_n(wA)),
+            (b.label, mB, sB, dB, effective_n(wB)),
+        ):
             Y = colour.luminance(d)
             lab_d = colorimetry.linear_rgb_to_lab(d)
             vals = {
@@ -862,11 +987,14 @@ def two_states(
                     "ci95_high": float(np.percentile(d, 97.5)),
                 }
             )
-    checks = check_tiles(stats, cal, c2) if check_regions(cfg) else None
     return {
         "states": pd.DataFrame(state_rows),
         "differences": pd.DataFrame(diff_rows),
         "samples": refl,
-        "calibration": cal,
-        "checks": checks,
+        "calibration": cals[a.label],
+        "calibrations": cals,
+        "calibration_mode": mode,
+        "kinds": kinds,
+        "warnings": warns,
+        "checks": pd.concat(checks, ignore_index=True) if checks else None,
     }
