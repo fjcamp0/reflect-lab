@@ -14,6 +14,11 @@ version: "1.0.1"
 date-released: 2026-12-12
 license: Apache-2.0
 repository-code: "https://github.com/fjcamp0/reflect-lab"
+doi: "10.5281/zenodo.25124562"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25124563"
+    description: "Version 1.0.1 on Zenodo"
 keywords:
   - spectroelectrochemistry
   - electrochromism

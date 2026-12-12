@@ -1,5 +1,7 @@
 # reflect-lab
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25124562.svg)](https://doi.org/10.5281/zenodo.25124562)
+
 Reflectance spectroelectrochemistry from camera video. You film an electrode while a
 potentiostat switches it, with a small grey checker (four LEGO tiles) in the frame.
 reflect-lab undoes the transfer curve the camera app wrote into the video, turns the
@@ -37,16 +39,20 @@ Please cite the article as well.</sub>
 
 ```bibtex
 @software{delcampo_reflectlab_2026,
-  author  = {del Campo, F. Javier},
-  title   = {reflect-lab: reflectance spectroelectrochemistry from camera video},
-  year    = {2026},
-  version = {1.0},
-  url     = {https://github.com/fjcamp0/reflect-lab},
-  license = {Apache-2.0},
-  note    = {Based on Velasco et al., Electrochim. Acta 525 (2025) 146062,
-             doi:10.1016/j.electacta.2025.146062}
+  author    = {del Campo, Francisco Javier},
+  title     = {reflect-lab: reflectance spectroelectrochemistry from camera video},
+  year      = {2026},
+  version   = {1.0.1},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25124563},
+  url       = {https://github.com/fjcamp0/reflect-lab},
+  license   = {Apache-2.0},
+  note      = {Based on Velasco et al., Electrochim. Acta 525 (2025) 146062,
+               doi:10.1016/j.electacta.2025.146062}
 }
 ```
+
+The software is archived on Zenodo: https://doi.org/10.5281/zenodo.25124562 (all versions; this DOI always resolves to the latest). Version 1.0.1 is https://doi.org/10.5281/zenodo.25124563.
 
 ## Install and run
 
