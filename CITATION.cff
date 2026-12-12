@@ -7,7 +7,8 @@ title: "reflect-lab: reflectance spectroelectrochemistry from camera video"
 type: software
 authors:
   - family-names: del Campo
-    given-names: F. Javier
+    given-names: Francisco Javier
+    orcid: "https://orcid.org/0000-0002-3637-5782"
     affiliation: "BCMaterials, Basque Center for Materials, Applications and Nanostructures"
 version: "1.0"
 date-released: 2026-12-11
@@ -43,7 +44,7 @@ preferred-citation:
     - family-names: Picón
       given-names: Artzai
     - family-names: del Campo
-      given-names: F. Javier
+      given-names: Francisco Javier
   journal: Electrochimica Acta
   volume: 525
   start: 146062
